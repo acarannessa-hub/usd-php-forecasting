@@ -218,3 +218,33 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+
+# Secrets and environment variables
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+credentials.json
+service_account.json
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Generated outputs and temporary files
+output/*
+!output/.gitkeep
+*.log
+.DS_Store
+Thumbs.db
+
+
+credentials/

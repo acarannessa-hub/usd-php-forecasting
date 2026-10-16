@@ -1,0 +1,12 @@
+{
+    "model_name": "Model 3 - USD/PHP + PH Inflation",
+    "model_id": "model_3_usd_php_ph_inflation",
+    "features": [
+        "usd_php",
+        "ph_inflation"
+    ],
+    "lookback": 12,
+    "forecast_horizon": 1,
+    "model_file": "model.keras",
+    "scaler_file": "scalers.pkl"
+}

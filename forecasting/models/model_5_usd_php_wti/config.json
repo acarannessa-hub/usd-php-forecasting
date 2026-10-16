@@ -1,0 +1,12 @@
+{
+    "model_name": "Model 5 - USD/PHP + WTI",
+    "model_id": "model_5_usd_php_wti",
+    "features": [
+        "usd_php",
+        "wti_price"
+    ],
+    "lookback": 12,
+    "forecast_horizon": 1,
+    "model_file": "model.keras",
+    "scaler_file": "scalers.pkl"
+}

@@ -1,0 +1,12 @@
+{
+    "model_name": "Model 2 - USD/PHP + MA7",
+    "model_id": "model_2_usd_php_ma7",
+    "features": [
+        "usd_php",
+        "ma7"
+    ],
+    "lookback": 12,
+    "forecast_horizon": 1,
+    "model_file": "model.keras",
+    "scaler_file": "scalers.pkl"
+}

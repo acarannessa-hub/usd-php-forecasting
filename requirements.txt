@@ -1,0 +1,9 @@
+pandas
+numpy
+requests
+scikit-learn
+tensorflow
+gspread
+google-auth
+python-dotenv
+joblib

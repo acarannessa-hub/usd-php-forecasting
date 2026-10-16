@@ -1,0 +1,10 @@
+{
+    "model_name": "Naive Baseline",
+    "model_id": "model_0_naive_baseline",
+    "model_type": "baseline",
+    "method": "Use the latest observed USD/PHP rate",
+    "target": "usd_php",
+    "forecast_horizon": 1,
+    "requires_trained_model": false,
+    "requires_scaler": false
+}
