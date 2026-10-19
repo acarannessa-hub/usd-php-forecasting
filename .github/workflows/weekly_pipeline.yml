@@ -1,28 +1,38 @@
-
-name: Weekly USD PHP Forecasting Pipeline
+﻿name: Weekly USD PHP Forecasting Pipeline
 
 on:
   workflow_dispatch:
+    inputs:
+      as_of:
+        description: "Optional reference date YYYY-MM-DD (blank = today)"
+        required: false
+        default: ""
   schedule:
-    - cron: "0 1 * * 1"
+    # TESTING: every 5 minutes (GitHub's minimum). Remove when done.
+    - cron: "*/5 * * * *"
+    # PRODUCTION: Thursdays 01:00 UTC. Uncomment when done.
+    # - cron: "0 1 * * 4"
 
 permissions:
   contents: read
 
+concurrency:
+  group: usd-php-forecast
+  cancel-in-progress: false
+
 jobs:
   weekly-forecast:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
 
     env:
       GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
       GOOGLE_APPLICATION_CREDENTIALS: ${{ github.workspace }}/credentials/google-service-account.json
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
           cache: pip
@@ -35,46 +45,29 @@ jobs:
         env:
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
         run: |
-          test -n "$GOOGLE_SERVICE_ACCOUNT_JSON" || {
-            echo "Missing GOOGLE_SERVICE_ACCOUNT_JSON"
-            exit 1
-          }
+          test -n "$GOOGLE_SERVICE_ACCOUNT_JSON" || { echo "Missing GOOGLE_SERVICE_ACCOUNT_JSON"; exit 1; }
           mkdir -p credentials
-          printf '%s' "$GOOGLE_SERVICE_ACCOUNT_JSON" \
-            > credentials/google-service-account.json
+          printf '%s' "$GOOGLE_SERVICE_ACCOUNT_JSON" > credentials/google-service-account.json
           python -m json.tool credentials/google-service-account.json > /dev/null
           chmod 600 credentials/google-service-account.json
 
       - name: Validate required secrets
         env:
           EIA_API_KEY: ${{ secrets.EIA_API_KEY }}
-          GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
         run: |
-          test -n "$EIA_API_KEY" || {
-            echo "Missing EIA_API_KEY"
-            exit 1
-          }
-          test -n "$GOOGLE_SHEET_ID" || {
-            echo "Missing GOOGLE_SHEET_ID"
-            exit 1
-          }
+          test -n "$EIA_API_KEY" || { echo "Missing EIA_API_KEY"; exit 1; }
+          test -n "$GOOGLE_SHEET_ID" || { echo "Missing GOOGLE_SHEET_ID"; exit 1; }
 
-      - name: Fetch USD PHP data
-        run: python preprocessing/fetch_usd_php.py
-
-      - name: Fetch Philippines inflation
-        run: python preprocessing/fetch_ph_inflation.py
-
-      - name: Fetch US inflation
-        run: python preprocessing/fetch_us_inflation.py
-
-      - name: Fetch WTI data
+      - name: Build prediction dataset (latest 12 complete weeks)
         env:
           EIA_API_KEY: ${{ secrets.EIA_API_KEY }}
-        run: python preprocessing/fetch_wti.py
-
-      - name: Integrate weekly dataset
-        run: python integration/build_weekly_dataset.py
+          AS_OF: ${{ inputs.as_of }}
+        run: |
+          if [ -n "$AS_OF" ]; then
+            python integration/build_prediction_dataset.py --as-of "$AS_OF"
+          else
+            python integration/build_prediction_dataset.py
+          fi
 
       - name: Generate forecasts
         run: python forecasting/predict.py
