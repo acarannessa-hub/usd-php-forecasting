@@ -43,6 +43,8 @@ MODEL_FOLDERS = {
     "model_6_all_features": [
         "usd_php", "ma7", "ph_inflation", "us_inflation", "wti_price"
     ],
+    # Model 2 design retrained on all available data (trained in Colab).
+    "model_7_usd_php_ma7_full": ["usd_php", "ma7"],
 }
 LOOKBACK = 12
 REQUIRED_COLUMNS = [

@@ -1,0 +1,18 @@
+{
+    "model_name": "Model 7 - USD/PHP + MA7 (Full History)",
+    "model_id": "model_7_usd_php_ma7_full",
+    "features": [
+        "usd_php",
+        "ma7"
+    ],
+    "lookback": 12,
+    "forecast_horizon": 1,
+    "model_file": "model.keras",
+    "scaler_file": "scalers.pkl",
+    "train_start": "1978-02-26",
+    "trained_through_week_ending": "2026-10-04",
+    "n_training_windows": 2506,
+    "epochs": 33,
+    "sklearn_version": "1.6.1",
+    "tensorflow_version": "2.21.0"
+}

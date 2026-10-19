@@ -74,3 +74,6 @@ jobs:
 
       - name: Publish forecasts to Google Sheets
         run: python forecasting/publish_forecasts.py
+
+      - name: Publish dashboard data
+        run: python forecasting/publish_dashboard_data.py
