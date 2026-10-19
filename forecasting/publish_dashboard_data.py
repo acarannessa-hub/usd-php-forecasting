@@ -20,9 +20,9 @@ Tabs (created automatically if missing):
     Run_Log      one row per run: data freshness and carried-forward inflation.
 
 The Forecasts tab is only READ here; publish_forecasts.py still owns it.
-Only forecasts made on/before the Monday of their forecast week are counted in
-the Leaderboard (made_before_week_start = TRUE), so late/back-filled runs do
-not flatter a model.
+Only forecasts made in advance (before the target week's Friday close;
+made_in_advance = TRUE) are counted in the Leaderboard, so late/back-filled
+runs do not flatter a model. Late runs still appear in Evaluation.
 """
 
 from __future__ import annotations
@@ -96,7 +96,11 @@ def build_evaluation(forecasts: pd.DataFrame, actuals: pd.DataFrame) -> pd.DataF
     if f.empty:
         return pd.DataFrame()
 
-    f["made_before_week_start"] = f["forecast_run_date"] <= f["forecast_week_start"]
+    # In advance = made before the target week's Friday close (Sunday - 2 days).
+    # The pipeline only ever uses COMPLETE weeks before the target week, so
+    # there is no data leakage; this just excludes forecasts produced after the
+    # answer was already public (late runs / back-fills).
+    f["made_in_advance"] = f["forecast_run_date"] < f["forecast_week_ending"] - pd.Timedelta(days=2)
     f["error"] = f["predicted_usd_php"] - f["actual_usd_php"]
     f["abs_error"] = f["error"].abs()
     f["pct_error"] = f["error"] / f["actual_usd_php"] * 100
@@ -115,7 +119,7 @@ def build_evaluation(forecasts: pd.DataFrame, actuals: pd.DataFrame) -> pd.DataF
     f["direction_correct"] = np.where(valid, (pred_move == real_move).astype(float), np.nan)
 
     columns = ["forecast_week_ending", "forecast_week_start", "forecast_run_date",
-               "made_before_week_start", "model_id", "model_name", "predicted_usd_php",
+               "made_in_advance", "model_id", "model_name", "predicted_usd_php",
                "actual_usd_php", "prior_actual_usd_php", "error", "abs_error", "pct_error",
                "naive_predicted_usd_php", "beat_naive", "direction_correct"]
     f = f.sort_values(["forecast_week_ending", "model_id"])[columns].copy()
@@ -127,7 +131,7 @@ def build_evaluation(forecasts: pd.DataFrame, actuals: pd.DataFrame) -> pd.DataF
 def build_leaderboard(evaluation: pd.DataFrame) -> pd.DataFrame:
     if evaluation.empty:
         return pd.DataFrame()
-    true_fc = evaluation[evaluation["made_before_week_start"]].copy()
+    true_fc = evaluation[evaluation["made_in_advance"]].copy()
     if true_fc.empty:
         return pd.DataFrame()
     last_weeks = sorted(true_fc["forecast_week_ending"].unique())[-12:]
@@ -149,6 +153,23 @@ def build_leaderboard(evaluation: pd.DataFrame) -> pd.DataFrame:
 
 
 # ------------------------------------------------------------ sheet I/O ---
+def sheet_date(value) -> str:
+    """Date cell -> 'YYYY-MM-DD', whatever the sheet's display format/locale is.
+
+    Reads use UNFORMATTED_VALUE, so date cells arrive as serial numbers
+    (days since 1899-12-30); plain-text cells arrive as the ISO text we wrote.
+    """
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and 20000 < value < 80000:
+        return (pd.Timestamp("1899-12-30") + pd.Timedelta(days=float(value))).strftime("%Y-%m-%d")
+    text = str(value).strip()
+    parsed = pd.to_datetime(text, format="%Y-%m-%d", errors="coerce")
+    return parsed.strftime("%Y-%m-%d") if pd.notna(parsed) else text
+
+
+def read_values(ws) -> list[list]:
+    return ws.get_all_values(value_render_option="UNFORMATTED_VALUE")
+
+
 def clean_cell(value):
     if value is None or (isinstance(value, float) and not np.isfinite(value)):
         return ""
@@ -180,17 +201,17 @@ def ensure_worksheet(spreadsheet, title: str, headers: list[str]):
 def upsert_rows(ws, headers: list[str], rows: list[list], key_columns: list[int],
                 update_existing: bool = True) -> tuple[int, int]:
     """Insert rows by key; update existing rows in place. Returns (added, updated)."""
-    existing = ws.get_all_values()
+    existing = read_values(ws)
     index = {}
     for number, row in enumerate(existing[1:], start=2):
         padded = row + [""] * (len(headers) - len(row))
-        index[tuple(str(padded[i]).strip() for i in key_columns)] = number
+        index[tuple(sheet_date(padded[i]) for i in key_columns)] = number
 
     to_append, updates = [], []
     last_col = chr(ord("A") + len(headers) - 1)
     for row in rows:
         row = [clean_cell(v) for v in row]
-        key = tuple(str(row[i]).strip() for i in key_columns)
+        key = tuple(sheet_date(row[i]) for i in key_columns)
         if key in index:
             if update_existing:
                 updates.append({"range": f"A{index[key]}:{last_col}{index[key]}", "values": [row]})
@@ -214,17 +235,21 @@ def write_table(ws, df: pd.DataFrame, headers_if_empty: list[str]) -> None:
 
 
 def read_forecasts(ws) -> pd.DataFrame:
-    values = ws.get_all_values()
+    values = read_values(ws)
     if len(values) < 2:
         return pd.DataFrame()
-    return pd.DataFrame(values[1:], columns=values[0])
+    data = pd.DataFrame(values[1:], columns=values[0])
+    for column in ["forecast_run_date", "forecast_week_ending"]:
+        data[column] = data[column].map(sheet_date)
+    return data
 
 
 def read_actuals(ws) -> pd.DataFrame:
-    values = ws.get_all_values()
+    values = read_values(ws)
     if len(values) < 2:
         return pd.DataFrame(columns=ACTUAL_HEADERS)
     data = pd.DataFrame(values[1:], columns=values[0])
+    data["week_ending_date"] = data["week_ending_date"].map(sheet_date)
     data["usd_php"] = pd.to_numeric(data["usd_php"], errors="coerce")
     return data.dropna(subset=["usd_php"])
 
@@ -257,15 +282,30 @@ def publish(backfill_weeks: int = 0) -> None:
     added, updated = upsert_rows(actuals_ws, ACTUAL_HEADERS, latest.values.tolist(), [0])
     print(f"Actuals: {added} added, {updated} updated.")
 
-    evaluation = build_evaluation(read_forecasts(forecasts_ws), read_actuals(actuals_ws))
+    forecasts_df = read_forecasts(forecasts_ws)
+    actuals_df = read_actuals(actuals_ws)
+    evaluation = build_evaluation(forecasts_df, actuals_df)
     leaderboard = build_leaderboard(evaluation)
+
+    # Diagnostics: shows WHY Evaluation/Leaderboard are empty.
+    print("\n--- Diagnostics ---")
+    print(f"Forecast rows read: {len(forecasts_df)}"
+          + (f" | forecast weeks {forecasts_df['forecast_week_ending'].min()} to "
+             f"{forecasts_df['forecast_week_ending'].max()}" if len(forecasts_df) else ""))
+    print(f"Actual weeks read: {len(actuals_df)}"
+          + (f" | actual weeks {actuals_df['week_ending_date'].min()} to "
+             f"{actuals_df['week_ending_date'].max()}" if len(actuals_df) else ""))
+    if len(forecasts_df) and len(actuals_df):
+        matched = forecasts_df["forecast_week_ending"].isin(actuals_df["week_ending_date"]).sum()
+        print(f"Forecast rows whose week already has an actual: {matched}")
+    print("-------------------\n")
     eval_headers = ["forecast_week_ending", "model_id", "predicted_usd_php", "actual_usd_php"]
     lb_headers = ["window", "model_id", "model_name", "n_weeks", "mae", "rmse"]
     write_table(ensure_worksheet_blank(spreadsheet, "Evaluation"), evaluation, eval_headers)
     write_table(ensure_worksheet_blank(spreadsheet, "Leaderboard"), leaderboard, lb_headers)
     print(f"Evaluation: {len(evaluation)} forecast row(s) with a known actual.")
     if leaderboard.empty:
-        print("Leaderboard: no forecasts made before their week started yet (it fills in as weeks complete).")
+        print("Leaderboard: no in-advance forecasts with a known actual yet (it fills in as weeks complete).")
     else:
         print(f"Leaderboard: {len(leaderboard)} row(s).")
 
