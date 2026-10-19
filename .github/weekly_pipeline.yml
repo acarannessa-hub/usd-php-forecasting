@@ -9,9 +9,10 @@ on:
         default: ""
   schedule:
     # TESTING: every 5 minutes (GitHub's minimum). Remove this line when done.
-    - cron: "*/5 * * * *"
+    # - cron: "*/5 * * * *"
+
     # PRODUCTION: Mondays 01:00 UTC (9:00 AM Philippines). Uncomment when done.
-    # - cron: "0 1 * * 1"
+    - cron: "0 1 * * 1"
 
 permissions:
   contents: read
