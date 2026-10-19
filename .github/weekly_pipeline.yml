@@ -1,0 +1,76 @@
+name: Weekly USD PHP Forecasting Pipeline
+
+on:
+  workflow_dispatch:
+    inputs:
+      as_of:
+        description: "Optional reference date YYYY-MM-DD (blank = today)"
+        required: false
+        default: ""
+  schedule:
+    # TESTING: every 5 minutes (GitHub's minimum). Remove this line when done.
+    - cron: "*/5 * * * *"
+    # PRODUCTION: Mondays 01:00 UTC (9:00 AM Philippines). Uncomment when done.
+    # - cron: "0 1 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: usd-php-forecast
+  cancel-in-progress: false
+
+jobs:
+  weekly-forecast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    env:
+      GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
+      GOOGLE_APPLICATION_CREDENTIALS: ${{ github.workspace }}/credentials/google-service-account.json
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Configure Google credentials
+        env:
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+        run: |
+          test -n "$GOOGLE_SERVICE_ACCOUNT_JSON" || { echo "Missing GOOGLE_SERVICE_ACCOUNT_JSON"; exit 1; }
+          mkdir -p credentials
+          printf '%s' "$GOOGLE_SERVICE_ACCOUNT_JSON" > credentials/google-service-account.json
+          python -m json.tool credentials/google-service-account.json > /dev/null
+          chmod 600 credentials/google-service-account.json
+
+      - name: Validate required secrets
+        env:
+          EIA_API_KEY: ${{ secrets.EIA_API_KEY }}
+        run: |
+          test -n "$EIA_API_KEY" || { echo "Missing EIA_API_KEY"; exit 1; }
+          test -n "$GOOGLE_SHEET_ID" || { echo "Missing GOOGLE_SHEET_ID"; exit 1; }
+
+      - name: Build prediction dataset (latest 12 complete weeks)
+        env:
+          EIA_API_KEY: ${{ secrets.EIA_API_KEY }}
+          AS_OF: ${{ inputs.as_of }}
+        run: |
+          if [ -n "$AS_OF" ]; then
+            python integration/build_prediction_dataset.py --as-of "$AS_OF"
+          else
+            python integration/build_prediction_dataset.py
+          fi
+
+      - name: Generate forecasts
+        run: python forecasting/predict.py
+
+      - name: Publish forecasts to Google Sheets
+        run: python forecasting/publish_forecasts.py

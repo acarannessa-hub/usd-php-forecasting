@@ -13,7 +13,7 @@ SHEET_CSV_URL = (
 )
 
 START_DATE = pd.Timestamp("2016-10-01")
-END_DATE = pd.Timestamp("2026-08-31")
+END_DATE = pd.Timestamp.today().normalize()
 MONTHS = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun",
     "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -128,7 +128,11 @@ def clean_daily_data(daily: pd.DataFrame) -> pd.DataFrame:
     return cleaned
 
 
-def aggregate_weekly(daily_clean: pd.DataFrame) -> pd.DataFrame:
+def aggregate_weekly(
+    daily_clean: pd.DataFrame,
+    start_date: pd.Timestamp = START_DATE,
+    end_date: pd.Timestamp = END_DATE,
+) -> pd.DataFrame:
     """Use the last available rate per Monday–Sunday week and calculate MA7."""
     weekly = (
         daily_clean.set_index("date")["usd_php"]
@@ -147,8 +151,8 @@ def aggregate_weekly(daily_clean: pd.DataFrame) -> pd.DataFrame:
     # Match the study's rule: retain only complete calendar weeks
     # entirely inside the stated study period.
     weekly = weekly[
-        (weekly["week_start_date"] >= START_DATE)
-        & (weekly["week_ending_date"] <= END_DATE)
+        (weekly["week_start_date"] >= start_date)
+        & (weekly["week_ending_date"] <= end_date)
     ].copy()
 
     weekly = (

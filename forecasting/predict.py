@@ -1,10 +1,12 @@
 """Generate next-week USD/PHP forecasts from the saved baseline and LSTM models.
 
-Run from the project root:
+Run from the project root (build the input first):
+    python .\\integration\\build_prediction_dataset.py
     python .\\forecasting\\predict.py
+    python .\\forecasting\\predict.py --input output\\integrated_weekly_dataset.csv
 
 Inputs:
-    output/integrated_weekly_dataset.csv
+    output/prediction_dataset.csv (latest 12 complete weeks; default)
     forecasting/models/model_*/config.json
     forecasting/models/model_*/model.keras (LSTM models)
     forecasting/models/model_*/scalers.pkl (LSTM models)
@@ -17,6 +19,7 @@ This script performs inference only. It does not train or update any model.
 
 from __future__ import annotations
 
+import argparse
 import json
 import pickle
 import warnings
@@ -26,7 +29,7 @@ import numpy as np
 import pandas as pd
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-INPUT_FILE = PROJECT_ROOT / "output" / "integrated_weekly_dataset.csv"
+INPUT_FILE = PROJECT_ROOT / "output" / "prediction_dataset.csv"
 MODELS_DIR = PROJECT_ROOT / "forecasting" / "models"
 OUTPUT_FILE = PROJECT_ROOT / "output" / "weekly_forecasts.csv"
 
@@ -48,15 +51,15 @@ REQUIRED_COLUMNS = [
 ]
 
 
-def load_integrated_data() -> pd.DataFrame:
-    if not INPUT_FILE.exists():
+def load_integrated_data(input_file: Path = INPUT_FILE) -> pd.DataFrame:
+    if not input_file.exists():
         raise FileNotFoundError(
-            f"Integrated dataset not found: {INPUT_FILE}\n"
-            "Run the preprocessing scripts and integration script first."
+            f"Input dataset not found: {input_file}\n"
+            "Run integration/build_prediction_dataset.py first."
         )
 
     data = pd.read_csv(
-        INPUT_FILE,
+        input_file,
         parse_dates=["week_start_date", "week_ending_date"],
     )
     missing = [column for column in REQUIRED_COLUMNS if column not in data.columns]
@@ -89,6 +92,40 @@ def load_integrated_data() -> pd.DataFrame:
         )
     if not np.isfinite(latest_window[numeric_features].to_numpy(dtype=float)).all():
         raise ValueError("The latest 12 rows contain infinite feature values.")
+
+    # Column names/order must match what the models were trained on.
+    if list(data.columns) != REQUIRED_COLUMNS:
+        raise ValueError(
+            f"Unexpected columns/order: {list(data.columns)}; "
+            f"expected {REQUIRED_COLUMNS}."
+        )
+
+    # The 12 rows must be consecutive Monday-Sunday weeks (no gaps).
+    if not (latest_window["week_start_date"].dt.dayofweek == 0).all() or not (
+        latest_window["week_ending_date"].dt.dayofweek == 6
+    ).all():
+        raise ValueError("The latest 12 rows are not Monday-Sunday weeks.")
+    if not (
+        latest_window["week_ending_date"].diff().dropna() == pd.Timedelta(days=7)
+    ).all():
+        raise ValueError("The latest 12 weekly rows are not consecutive.")
+
+    # Rows 7-12 of the window have 6 earlier rows inside it, so MA7 can be
+    # recomputed and compared with the stored value.
+    recomputed = latest_window["usd_php"].rolling(7).mean().iloc[6:]
+    if not np.allclose(recomputed, latest_window["ma7"].iloc[6:], rtol=0, atol=1e-6):
+        raise ValueError("Stored ma7 does not match the 7-week mean of usd_php.")
+
+    # Freshness: warn (do not hide) if the data is behind the calendar.
+    today = pd.Timestamp.today().normalize()
+    expected_latest = today - pd.Timedelta(days=(today.dayofweek + 1) % 7)
+    newest = pd.Timestamp(latest_window["week_ending_date"].iloc[-1])
+    if newest < expected_latest:
+        print(
+            f"WARNING: latest week in the input ends {newest.date()}, but the "
+            f"latest complete calendar week ends {expected_latest.date()}. "
+            "Rebuild the prediction dataset to use newer data."
+        )
 
     return data
 
@@ -162,7 +199,10 @@ def predict_lstm(model_folder: str, features: list[str], window: pd.DataFrame) -
 
 
 def main() -> None:
-    data = load_integrated_data()
+    parser = argparse.ArgumentParser(description="Next-week USD/PHP inference")
+    parser.add_argument("--input", type=Path, default=INPUT_FILE)
+    args = parser.parse_args()
+    data = load_integrated_data(args.input)
     latest_window = data.tail(LOOKBACK).copy()
     latest_rate = float(data.iloc[-1]["usd_php"])
     last_week_ending = pd.Timestamp(data.iloc[-1]["week_ending_date"])

@@ -3,57 +3,119 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import time
 import requests
 
 
-START_DATE = "2016-10-01"
-END_DATE = "2026-08-31"
+START_DATE = pd.Timestamp("2016-10-01")
+END_DATE = pd.Timestamp.today().normalize()
 
 EIA_URL = "https://api.eia.gov/v2/petroleum/pri/spt/data/"
 SERIES_ID = "RWTC"
 
-OUTPUT_DIR = Path("output")
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+OUTPUT_DIR = PROJECT_ROOT / "output"
 DAILY_OUTPUT = OUTPUT_DIR / "wti_daily_cleaned.csv"
 WEEKLY_OUTPUT = OUTPUT_DIR / "wti_weekly_preprocessed.csv"
 
 
-def fetch_wti(api_key: str) -> pd.DataFrame:
-    """Fetch daily WTI spot-price observations from the EIA API."""
+PAGE_LENGTH = 5000
+MAX_ATTEMPTS = 5
+RETRY_STATUS = (429, 500, 502, 503, 504)
+# (connect timeout, read timeout) in seconds.
+TIMEOUT = (10, 30)
+
+
+def _redact(text: object, api_key: str) -> str:
+    """Remove the API key from any text that may be printed or raised."""
+    return str(text).replace(api_key, "***")
+
+
+def _get_page(session: requests.Session, params: dict, api_key: str) -> dict:
+    """GET one EIA page with retries/backoff; never leaks the API key."""
+    last_error = "unknown error"
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        try:
+            response = session.get(EIA_URL, params=params, timeout=TIMEOUT)
+        except requests.RequestException as exc:
+            # requests puts the full URL (including api_key) in some messages.
+            last_error = f"{type(exc).__name__}: {_redact(exc, api_key)}"
+        else:
+            if response.status_code == 200:
+                return response.json()
+            body = _redact(response.text[:300], api_key)
+            last_error = f"HTTP {response.status_code}: {body}"
+            if response.status_code not in RETRY_STATUS:
+                # 400/401/403 etc. will not fix themselves -- fail now.
+                raise RuntimeError(f"EIA request rejected ({last_error})")
+
+        print(f"EIA request failed (attempt {attempt}/{MAX_ATTEMPTS}): {last_error}")
+        if attempt < MAX_ATTEMPTS:
+            time.sleep(min(2 ** attempt, 30))
+
+    raise RuntimeError(
+        f"Failed to fetch WTI data after {MAX_ATTEMPTS} attempts: {last_error}"
+    )
+
+
+def fetch_wti(
+    api_key: str,
+    start: pd.Timestamp = START_DATE,
+    end: pd.Timestamp = END_DATE,
+) -> pd.DataFrame:
+    """Fetch daily WTI spot-price observations from the EIA API.
+
+    start/end default to the full study period used for training; the
+    prediction workflow passes a short recent window instead.
+    """
     params = {
         "api_key": api_key,
         "frequency": "daily",
         "data[0]": "value",
         "facets[series][]": SERIES_ID,
-        "start": START_DATE,
-        "end": END_DATE,
+        # EIA expects plain YYYY-MM-DD. Passing a pandas Timestamp sends
+        # "YYYY-MM-DD 00:00:00", a malformed value that can trigger HTTP 500.
+        "start": pd.Timestamp(start).strftime("%Y-%m-%d"),
+        "end": pd.Timestamp(end).strftime("%Y-%m-%d"),
         "sort[0][column]": "period",
         "sort[0][direction]": "asc",
         "offset": 0,
-        "length": 5000,
+        "length": PAGE_LENGTH,
     }
 
-    response = requests.get(EIA_URL, params=params, timeout=60)
-    response.raise_for_status()
-    payload = response.json()
+    raw_records: list[dict] = []
+    response_data: dict = {}
+    session = requests.Session()
+    while True:
+        payload = _get_page(session, params, api_key)
+        if "error" in payload:
+            raise ValueError(f"EIA API error: {_redact(payload['error'], api_key)}")
 
-    response_data = payload.get("response", {})
-    raw_records = response_data.get("data", [])
+        response_data = payload.get("response", {})
+        page = response_data.get("data", [])
+        raw_records.extend(page)
+
+        total = int(response_data.get("total", len(raw_records)))
+        if not page or len(raw_records) >= total:
+            break
+        params["offset"] += PAGE_LENGTH
 
     if not raw_records:
-        error_message = payload.get("error", {}).get("message")
-        if error_message:
-            raise ValueError(f"EIA API returned an error: {error_message}")
         raise ValueError(
-            "The EIA API returned no WTI observations for the study period. "
-            "Check the API key, series ID, and request parameters."
+            "EIA returned no WTI observations. Check the API response, "
+            "API key, series ID, and requested date range."
         )
 
     raw = pd.DataFrame(raw_records)
 
     required_columns = ["period", "value"]
-    missing_columns = [col for col in required_columns if col not in raw.columns]
+    missing_columns = [
+        col for col in required_columns if col not in raw.columns
+    ]
     if missing_columns:
-        raise ValueError(f"Missing required EIA columns: {missing_columns}")
+        raise ValueError(
+            f"Missing required EIA columns: {missing_columns}"
+        )
 
     print("Successfully retrieved WTI data from EIA.")
     print("Raw dataset shape:", raw.shape)
@@ -64,7 +126,11 @@ def fetch_wti(api_key: str) -> pd.DataFrame:
     return raw
 
 
-def clean_daily_data(raw: pd.DataFrame) -> pd.DataFrame:
+def clean_daily_data(
+    raw: pd.DataFrame,
+    start_date: pd.Timestamp = START_DATE,
+    end_date: pd.Timestamp = END_DATE,
+) -> pd.DataFrame:
     """Clean and validate daily WTI observations."""
     wti = raw[["period", "value"]].copy().rename(
         columns={"period": "date", "value": "wti_price"}
@@ -75,7 +141,7 @@ def clean_daily_data(raw: pd.DataFrame) -> pd.DataFrame:
 
     # Remove invalid dates before applying the study-period filter.
     wti = wti.dropna(subset=["date"]).copy()
-    wti = wti[wti["date"].between(START_DATE, END_DATE)].copy()
+    wti = wti[wti["date"].between(start_date, end_date)].copy()
 
     invalid_price_rows = wti[wti["wti_price"].isna()]
     if not invalid_price_rows.empty:
@@ -118,7 +184,11 @@ def clean_daily_data(raw: pd.DataFrame) -> pd.DataFrame:
     return wti
 
 
-def aggregate_weekly_data(daily: pd.DataFrame) -> pd.DataFrame:
+def aggregate_weekly_data(
+    daily: pd.DataFrame,
+    start_date: pd.Timestamp = START_DATE,
+    end_date: pd.Timestamp = END_DATE,
+) -> pd.DataFrame:
     """
     Aggregate daily WTI to Monday-Sunday weeks using the last available
     daily observation in each week. Keep only full calendar weeks contained
@@ -139,8 +209,8 @@ def aggregate_weekly_data(daily: pd.DataFrame) -> pd.DataFrame:
         .reset_index(drop=True)
     )
 
-    study_start = pd.Timestamp(START_DATE)
-    study_end = pd.Timestamp(END_DATE)
+    study_start = pd.Timestamp(start_date)
+    study_end = pd.Timestamp(end_date)
 
     # A complete calendar week must start on/after the study start and
     # end on/before the study end.

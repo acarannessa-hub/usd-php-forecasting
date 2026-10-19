@@ -12,8 +12,8 @@ SHEET_CSV_URL = (
     f"?format=csv&gid={GID}"
 )
 
-START_DATE = "2016-10-01"
-END_DATE = "2026-08-31"
+START_DATE = pd.Timestamp("2016-10-01")
+END_DATE = pd.Timestamp.today().normalize()
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 OUTPUT_DIR = PROJECT_ROOT / "output"
@@ -58,14 +58,36 @@ def preprocess_ph_inflation(raw: pd.DataFrame) -> pd.DataFrame:
     ph = ph[ph["date"].between(START_DATE, END_DATE)].copy()
     ph = ph.sort_values("date").reset_index(drop=True)
 
+    # Separate TRAILING blank months (not yet published) from blank months
+    # INSIDE the historical timeline. Only the former are dropped.
+    published = ph.loc[ph["inflation_rate"].notna(), "date"]
+    if published.empty:
+        raise ValueError("No published Philippine inflation values were found.")
+    unpublished = ph[ph["date"] > published.max()]
+    if not unpublished.empty:
+        print(
+            "NOTE: ignoring trailing month(s) with no published inflation "
+            "value yet: "
+            + ", ".join(unpublished["date"].dt.strftime("%Y-%m").tolist())
+        )
+    ph = ph[ph["date"] <= published.max()].copy()
+
+    # Expected timeline ends at the latest PUBLISHED month (not hard-coded).
     expected_months = pd.date_range(
-        start="2016-10-01",
-        end="2026-08-01",
+        start=START_DATE,
+        end=ph["date"].max(),
         freq="MS",
     )
     actual_months = pd.DatetimeIndex(ph["date"].dropna().unique())
     missing_months = expected_months.difference(actual_months)
     unexpected_months = actual_months.difference(expected_months)
+
+    interior_blank = ph.loc[ph["inflation_rate"].isna(), "date"]
+    assert interior_blank.empty, (
+        "Missing inflation rates INSIDE the historical timeline: "
+        f"{interior_blank.dt.strftime('%Y-%m').tolist()}. "
+        "Fix the source sheet; these are not filled automatically."
+    )
 
     assert not ph.empty, "The extracted dataset is empty."
     assert ph["date"].notna().all(), "Missing or invalid dates found."
