@@ -5,7 +5,11 @@ Run from the project root:
 
 Reads output/weekly_forecasts.csv and writes to the Forecasts worksheet.
 A row is uniquely identified by (forecast_week_ending, model_id). If that
-forecast already exists, its values are updated in place instead of duplicated.
+forecast already exists, its values are updated in place instead of duplicated,
+EXCEPT when the existing row was made in advance (before the target week's
+Friday close): that original forecast and its run date are kept, so a re-run
+for the same week (e.g. while a data source lags) cannot turn a genuine
+advance forecast into a "late" one.
 """
 from __future__ import annotations
 
@@ -28,6 +32,13 @@ EXPECTED_HEADERS = [
     "predicted_usd_php",
 ]
 REQUIRED_CSV_COLUMNS = ["forecast_week_ending", "model_id", "model_name", "predicted_usd_php"]
+
+
+def made_in_advance(run_date_text, week_ending_text) -> bool:
+    """True if the forecast was run before the target week's Friday close."""
+    run = pd.to_datetime(str(run_date_text).strip(), format="%Y-%m-%d", errors="coerce")
+    week = pd.to_datetime(str(week_ending_text).strip(), format="%Y-%m-%d", errors="coerce")
+    return bool(pd.notna(run) and pd.notna(week) and run < week - pd.Timedelta(days=2))
 
 
 def connect_worksheet():
@@ -98,9 +109,13 @@ def publish() -> None:
     # Key existing rows by forecast week + model. Use the last occurrence if the
     # sheet already contains historical duplicates; this script won't add more.
     existing_rows: dict[tuple[str, str], int] = {}
+    existing_run_dates: dict[tuple[str, str], str] = {}
     for row_number, row in enumerate(existing_values[1:], start=2):
         if len(row) >= 3 and row[1].strip() and row[2].strip():
             existing_rows[(row[1].strip(), row[2].strip())] = row_number
+            existing_run_dates[(row[1].strip(), row[2].strip())] = row[0]
+
+    kept_in_advance = 0
 
     to_append = []
     to_update = []
@@ -119,7 +134,10 @@ def publish() -> None:
         ]
         key = (week, model_id)
         if key in existing_rows:
-            to_update.append((existing_rows[key], row))
+            if made_in_advance(existing_run_dates[key], week):
+                kept_in_advance += 1  # keep the original advance forecast untouched
+            else:
+                to_update.append((existing_rows[key], row))
         else:
             to_append.append(row)
 
@@ -134,6 +152,7 @@ def publish() -> None:
     print(f"Forecast week ending: {forecasts['forecast_week_ending'].iloc[0]}")
     print(f"Rows added: {len(to_append)}")
     print(f"Existing rows updated: {len(to_update)}")
+    print(f"Advance forecasts kept unchanged: {kept_in_advance}")
     print(f"Total forecasts processed: {len(forecasts)}")
 
 
