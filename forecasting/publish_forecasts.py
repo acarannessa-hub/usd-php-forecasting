@@ -98,12 +98,18 @@ def publish() -> None:
     spreadsheet, worksheet = connect_worksheet()
 
     current_headers = worksheet.row_values(1)
-    if current_headers != EXPECTED_HEADERS:
+    # The first five columns must match exactly. Extra columns to the RIGHT
+    # (e.g. a helper column such as is_latest) are allowed and never modified:
+    # this script only writes columns A:E.
+    if current_headers[:len(EXPECTED_HEADERS)] != EXPECTED_HEADERS:
         raise ValueError(
             "The Forecasts worksheet headers do not match the expected columns.\n"
-            f"Expected: {EXPECTED_HEADERS}\nFound: {current_headers}\n"
+            f"Expected (columns A-E): {EXPECTED_HEADERS}\nFound: {current_headers}\n"
             "Please correct row 1 before publishing."
         )
+    extra_columns = current_headers[len(EXPECTED_HEADERS):]
+    if extra_columns:
+        print(f"NOTE: extra column(s) to the right are left untouched: {extra_columns}")
 
     existing_values = worksheet.get_all_values()
     # Key existing rows by forecast week + model. Use the last occurrence if the

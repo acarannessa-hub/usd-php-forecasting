@@ -184,7 +184,9 @@ def sheet_date(value) -> str:
 
 
 def read_values(ws) -> list[list]:
-    return ws.get_all_values(value_render_option="UNFORMATTED_VALUE")
+    values = ws.get_all_values(value_render_option="UNFORMATTED_VALUE")
+    width = max((len(r) for r in values), default=0)
+    return [r + [""] * (width - len(r)) for r in values]   # pad ragged rows
 
 
 def clean_cell(value):
