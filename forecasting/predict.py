@@ -7,7 +7,7 @@ Run from the project root (build the input first):
 
 Inputs:
     output/prediction_dataset.csv (latest 12 complete weeks; default)
-    forecasting/models/model_*/config.json
+    forecasting/models/model_*/config.json (features, lookback; optional tuned/hyperparameters)
     forecasting/models/model_*/model.keras (LSTM models)
     forecasting/models/model_*/scalers.pkl (LSTM models)
 
@@ -43,8 +43,12 @@ MODEL_FOLDERS = {
     "model_6_all_features": [
         "usd_php", "ma7", "ph_inflation", "us_inflation", "wti_price"
     ],
-    # Model 2 design retrained on all available data (trained in Colab).
-    "model_7_usd_php_ma7_full": ["usd_php", "ma7"],
+}
+# The training notebook derives folder names from the model names, which gives
+# "model_3_usd_php_ph_inflation". The pipeline (and the Google Sheet) use the id
+# below, so an alias folder is accepted when the primary folder is missing.
+FOLDER_ALIASES = {
+    "model_3_usd_php_inflation": ["model_3_usd_php_ph_inflation"],
 }
 LOOKBACK = 12
 REQUIRED_COLUMNS = [
@@ -132,9 +136,21 @@ def load_integrated_data(input_file: Path = INPUT_FILE) -> pd.DataFrame:
     return data
 
 
+def resolve_model_dir(model_folder: str) -> Path:
+    """Folder for a model id; falls back to a known notebook-derived alias."""
+    primary = MODELS_DIR / model_folder
+    if primary.exists():
+        return primary
+    for alias in FOLDER_ALIASES.get(model_folder, []):
+        if (MODELS_DIR / alias).exists():
+            print(f"NOTE: using alias folder '{alias}' for {model_folder}.")
+            return MODELS_DIR / alias
+    return primary  # missing: the caller reports the missing artifacts
+
+
 def predict_lstm(model_folder: str, features: list[str], window: pd.DataFrame) -> float:
     """Load a saved LSTM/scalers and return prediction in original USD/PHP units."""
-    folder = MODELS_DIR / model_folder
+    folder = resolve_model_dir(model_folder)
     config_path = folder / "config.json"
     model_path = folder / "model.keras"
     scaler_path = folder / "scalers.pkl"
@@ -151,6 +167,8 @@ def predict_lstm(model_folder: str, features: list[str], window: pd.DataFrame) -
             f"Feature order mismatch in {config_path.name}: expected {features}, "
             f"config contains {configured_features}"
         )
+    if config.get("tuned"):
+        print(f"NOTE: {model_folder} is a tuned model: {config.get('hyperparameters')}")
     lookback = int(config.get("lookback", LOOKBACK))
     if lookback != LOOKBACK:
         raise ValueError(
@@ -186,6 +204,13 @@ def predict_lstm(model_folder: str, features: list[str], window: pd.DataFrame) -
     import tensorflow as tf
 
     model = tf.keras.models.load_model(model_path, compile=False)
+    expected_shape = (None, lookback, len(features))
+    actual_shape = tuple(model.input_shape)
+    if actual_shape != expected_shape:
+        raise ValueError(
+            f"{model_folder}: model.keras expects input {actual_shape}, but the "
+            f"config/features imply {expected_shape}. The weights do not match the config."
+        )
     scaled_prediction = np.asarray(model.predict(model_input, verbose=0)).reshape(-1)
     if scaled_prediction.size != 1:
         raise ValueError(

@@ -8,5 +8,21 @@
     "lookback": 12,
     "forecast_horizon": 1,
     "model_file": "model.keras",
-    "scaler_file": "scalers.pkl"
+    "scaler_file": "scalers.pkl",
+    "tuned": true,
+    "selected_best": false,
+    "hyperparameters": {
+        "n_layers": 1,
+        "units_l0": 80,
+        "dropout": 0.1,
+        "learning_rate": 0.0031720575335660744,
+        "batch_size": 16,
+        "optimizer": "rmsprop"
+    },
+    "test_metrics": {
+        "MAE (PHP)": 0.41488903760910034,
+        "RMSE (PHP)": 0.5334203927191501,
+        "MAPE (%)": 0.7041491270065308
+    },
+    "validation_mae_php": 0.3154730796813965
 }

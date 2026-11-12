@@ -1,6 +1,6 @@
 {
     "model_name": "Model 3 - USD/PHP + PH Inflation",
-    "model_id": "model_3_usd_php_ph_inflation",
+    "model_id": "model_3_usd_php_inflation",
     "features": [
         "usd_php",
         "ph_inflation"
@@ -8,5 +8,21 @@
     "lookback": 12,
     "forecast_horizon": 1,
     "model_file": "model.keras",
-    "scaler_file": "scalers.pkl"
+    "scaler_file": "scalers.pkl",
+    "tuned": true,
+    "selected_best": false,
+    "hyperparameters": {
+        "n_layers": 1,
+        "units_l0": 96,
+        "dropout": 0.1,
+        "learning_rate": 0.004991656637543518,
+        "batch_size": 16,
+        "optimizer": "rmsprop"
+    },
+    "test_metrics": {
+        "MAE (PHP)": 0.42734551429748535,
+        "RMSE (PHP)": 0.5526693730498949,
+        "MAPE (%)": 0.7247006297111511
+    },
+    "validation_mae_php": 0.2983487844467163
 }
