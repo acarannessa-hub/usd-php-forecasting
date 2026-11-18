@@ -18,6 +18,11 @@ Tabs (created automatically if missing):
     Run_Log      one row per run: data freshness and carried-forward inflation.
     Latest       DERIVED, rewritten every run: the newest complete week, the week
                  before it and the change (for Looker Studio scorecards).
+    Forecast_View DERIVED, rewritten every run: the newest forecast week, one row
+                 per model, with change vs last actual, Up/Down/Flat, a typical
+                 range and a data-freshness note (Forecast page).
+    Metrics      DERIVED, rewritten every run: fixed Backtest rows (notebook test
+                 set) plus Live rows from real advance forecasts (Metrics page).
 
 The Forecasts tab is only READ here; publish_forecasts.py still owns it.
 Evaluation marks each forecast made_in_advance (before the target week's
@@ -169,6 +174,218 @@ def build_evaluation(forecasts: pd.DataFrame, actuals: pd.DataFrame) -> pd.DataF
     return f.reset_index(drop=True)
 
 
+# ------------------------------------------- plain-language dashboard tabs ---
+# Friendly names so the dashboard reads without knowing the model ids.
+# group: Reference = the yardstick, Comparable = tested as about the same as the
+# yardstick, Experimental = tested as worse than the yardstick.
+MODEL_INFO = {
+    NAIVE_ID: (0, "Model 0 · Same as last week", "Reference"),
+    "model_1_usd_php_only": (1, "Model 1 · USD/PHP only", "Comparable"),
+    "model_2_usd_php_ma7": (2, "Model 2 · USD/PHP + 7-week average", "Comparable"),
+    "model_3_usd_php_inflation": (3, "Model 3 · + PH inflation", "Comparable"),
+    "model_4_usd_php_us_inflation": (4, "Model 4 · + US inflation", "Experimental"),
+    "model_5_usd_php_wti": (5, "Model 5 · + oil price (WTI)", "Experimental"),
+    "model_6_all_features": (6, "Model 6 · all inputs", "Experimental"),
+}
+
+
+def model_info(model_id: str, fallback_name: str = "") -> tuple[int, str, str]:
+    if model_id in MODEL_INFO:
+        return MODEL_INFO[model_id]
+    return 99, str(fallback_name or model_id), "Experimental"
+
+
+# Test period of the tuned models: 77 weeks, 2025-03-09 to 2026-08-23
+# (07_lstm_model_development_all_models notebook; tuned models, 3-seed mean
+# for tuning, final test table). mape is a fraction (0.0068 = 0.68%).
+# beat_naive_share: share of test weeks the model was closer than "same as last week".
+BACKTEST_PERIOD = "2025-03-09 to 2026-08-23"
+BACKTEST_WEEKS = 77
+BACKTEST = {
+    # model_id: (mae, rmse, mape, beat_naive_share, verdict)
+    NAIVE_ID: (0.3996, 0.5285, 0.006803, None, "Reference"),
+    "model_2_usd_php_ma7": (0.4149, 0.5334, 0.007041, 0.506494, "About the same as naive"),
+    "model_3_usd_php_inflation": (0.4273, 0.5527, 0.007247, 0.454545, "About the same as naive"),
+    "model_1_usd_php_only": (0.4325, 0.5544, 0.007322, 0.467532, "About the same as naive"),
+    "model_4_usd_php_us_inflation": (0.4574, 0.5682, 0.007749, 0.376623, "Worse than naive"),
+    "model_6_all_features": (0.5044, 0.6302, 0.008518, 0.389610, "Worse than naive"),
+    "model_5_usd_php_wti": (0.5102, 0.6480, 0.008622, 0.376623, "Worse than naive"),
+}
+
+# Typical range: last actual + the 10th/90th percentile of the last 52 weekly
+# changes (about 80% of weeks). Chosen on pre-test history only; on the test
+# weeks about 3 in 4 weeks landed inside it.
+RANGE_WINDOW = 52
+RANGE_MIN_CHANGES = 26
+FLAT_TOLERANCE = 0.10          # PHP; smaller moves are shown as "Flat"
+LIVE_MIN_WEEKS = 8             # fewer live weeks -> "Too early to judge"
+LIVE_FULL_WEEKS = 26           # fewer live weeks -> verdict marked "(early)"
+SAME_BAND = 0.05               # within +-5% of naive MAE = "About the same"
+
+FORECAST_VIEW_HEADERS = ["forecast_week_ending", "forecast_week", "model_id", "model", "group",
+                         "predicted_usd_php", "last_actual_usd_php", "change_php", "expects",
+                         "likely_low", "likely_high", "data_status", "data_note", "updated_on"]
+METRICS_HEADERS = ["basis", "model_id", "model", "group", "weeks", "mae_php", "rmse_php",
+                   "mape", "vs_naive", "beat_naive_share", "verdict", "period"]
+
+
+def typical_range(actuals: pd.DataFrame, as_of_week: pd.Timestamp) -> tuple[float, float] | None:
+    """(low change, high change) from consecutive-week changes up to as_of_week."""
+    a = actuals.copy()
+    a["week_ending_date"] = pd.to_datetime(a["week_ending_date"])
+    rate = a.dropna(subset=["usd_php"]).drop_duplicates("week_ending_date", keep="last") \
+            .set_index("week_ending_date")["usd_php"].astype(float).sort_index()
+    rate = rate[rate.index <= as_of_week].tail(RANGE_WINDOW + 1)
+    change = (rate - rate.shift(1, freq="7D").reindex(rate.index)).dropna()  # consecutive weeks only
+    if len(change) < RANGE_MIN_CHANGES:
+        return None
+    low, high = np.quantile(change, [0.10, 0.90])
+    return float(low), float(high)
+
+
+def _weeks_text(n) -> str:
+    return f"{int(n)} week" + ("" if int(n) == 1 else "s")
+
+
+def build_forecast_view(forecasts: pd.DataFrame, actuals: pd.DataFrame, meta: dict | None,
+                        run_date: str) -> pd.DataFrame:
+    """Newest forecast week only, one row per model, in plain language."""
+    if forecasts.empty or actuals.empty:
+        return pd.DataFrame()
+    f = forecasts.copy()
+    f["forecast_week_ending"] = pd.to_datetime(f["forecast_week_ending"], errors="coerce")
+    f["forecast_run_date"] = pd.to_datetime(f["forecast_run_date"], errors="coerce")
+    f["predicted_usd_php"] = pd.to_numeric(f["predicted_usd_php"], errors="coerce")
+    f = f.dropna(subset=["forecast_week_ending", "predicted_usd_php"])
+    if f.empty:
+        return pd.DataFrame()
+    week = f["forecast_week_ending"].max()
+    f = (f[f["forecast_week_ending"] == week].sort_values("forecast_run_date")
+         .drop_duplicates("model_id", keep="last"))
+    skipped = sorted(set(f["model_id"]) - set(MODEL_INFO))
+    if skipped:
+        print(f"Forecast_View: skipping model(s) not on the dashboard: {', '.join(skipped)}")
+    f = f[f["model_id"].isin(MODEL_INFO)]
+    if f.empty:
+        return pd.DataFrame()
+
+    a = actuals.copy()
+    a["week_ending_date"] = pd.to_datetime(a["week_ending_date"])
+    a["usd_php"] = pd.to_numeric(a["usd_php"], errors="coerce")
+    a = a.dropna(subset=["usd_php"]).sort_values("week_ending_date")
+    before = a[a["week_ending_date"] < week]
+    if before.empty:
+        return pd.DataFrame()
+    last_week, last_actual = before["week_ending_date"].iloc[-1], float(before["usd_php"].iloc[-1])
+
+    band = typical_range(a, last_week)
+    low = last_actual + band[0] if band else np.nan
+    high = last_actual + band[1] if band else np.nan
+
+    meta = meta or {}
+    behind = meta.get("weeks_behind_calendar")
+    if (a["week_ending_date"] == week).any():
+        status = "Week already ended: compare with the actual in the Metrics page"
+    elif isinstance(behind, (int, float)) and behind > 0:
+        status = f"Data is {_weeks_text(behind)} behind"
+    else:
+        status = "Up to date"
+    notes = [f"Based on data through week ending {last_week:%b} {last_week.day}, {last_week:%Y}"]
+    for label, key in (("PH inflation", "ph_inflation_carried_forward_months"),
+                       ("US inflation", "us_inflation_carried_forward_months")):
+        months = meta.get(key) or []
+        if months:
+            notes.append(f"{label} not yet published for {', '.join(months)} (last published value reused)")
+    note = "; ".join(notes)
+
+    start = week - pd.Timedelta(days=6)
+    label = (f"{start:%b} {start.day} to {week:%b} {week.day}, {week:%Y}" if start.month != week.month
+             else f"{start:%b} {start.day} to {week.day}, {week:%Y}")
+
+    rows = []
+    for _, r in f.iterrows():
+        order, name, group = model_info(r["model_id"], r.get("model_name", ""))
+        change = float(r["predicted_usd_php"]) - last_actual
+        rows.append({
+            "forecast_week_ending": week.strftime("%Y-%m-%d"), "forecast_week": label,
+            "model_id": r["model_id"], "model": name, "group": group,
+            "predicted_usd_php": float(r["predicted_usd_php"]), "last_actual_usd_php": last_actual,
+            "change_php": change,
+            "expects": "Flat" if abs(change) < FLAT_TOLERANCE else ("Up" if change > 0 else "Down"),
+            "likely_low": low, "likely_high": high,
+            "data_status": status, "data_note": note, "updated_on": run_date, "_order": order})
+    out = pd.DataFrame(rows).sort_values(["_order", "model_id"]).drop(columns="_order")
+    return out[FORECAST_VIEW_HEADERS].reset_index(drop=True)
+
+
+def _live_verdict(ratio: float, weeks: int, is_naive: bool) -> str:
+    if is_naive:
+        return "Reference" if weeks > 0 else "Waiting for data"
+    if weeks == 0:
+        return "Waiting for data"
+    if weeks < LIVE_MIN_WEEKS:
+        return "Too early to judge"
+    if ratio <= 1 - SAME_BAND:
+        text = "Better than naive"
+    elif ratio <= 1 + SAME_BAND:
+        text = "About the same as naive"
+    else:
+        text = "Worse than naive"
+    return text + (" (early)" if weeks < LIVE_FULL_WEEKS else "")
+
+
+def build_metrics(evaluation: pd.DataFrame) -> pd.DataFrame:
+    """Backtest rows (fixed, from the notebook) + Live rows (from real forecasts)."""
+    rows = []
+    for model_id, (mae, rmse, mape, share, verdict) in BACKTEST.items():
+        order, name, group = model_info(model_id)
+        rows.append({"basis": "Backtest", "model_id": model_id, "model": name, "group": group,
+                     "weeks": BACKTEST_WEEKS, "mae_php": mae, "rmse_php": rmse, "mape": mape,
+                     "vs_naive": mae / BACKTEST[NAIVE_ID][0] - 1, "beat_naive_share": share,
+                     "verdict": verdict, "period": BACKTEST_PERIOD, "_order": order})
+
+    live = pd.DataFrame()
+    if not evaluation.empty:
+        live = evaluation[evaluation["made_in_advance"].astype(str).str.upper() == "TRUE"].copy()
+    ids = list(BACKTEST)   # only the models shown on the dashboard (Model 7 etc. are ignored)
+    # Compare every model on the SAME weeks the naive model was also scored on.
+    naive_weeks = set()
+    if not live.empty:
+        naive_weeks = set(live.loc[live["model_id"] == NAIVE_ID, "forecast_week_ending"])
+    for model_id in ids:
+        order, name, group = model_info(model_id)
+        sub = live[(live["model_id"] == model_id) & live["forecast_week_ending"].isin(naive_weeks)] \
+            if not live.empty else live
+        weeks = len(sub)
+        is_naive = model_id == NAIVE_ID
+        if weeks:
+            err = sub["error"].astype(float)
+            mae = float(err.abs().mean())
+            rmse = float(np.sqrt((err ** 2).mean()))
+            mape = float((sub["pct_error"].astype(float).abs() / 100).mean())
+            same_weeks_naive = live[(live["model_id"] == NAIVE_ID)
+                                    & live["forecast_week_ending"].isin(sub["forecast_week_ending"])]
+            base = float(same_weeks_naive["abs_error"].astype(float).mean())
+            ratio = mae / base if base else np.nan
+            beat = sub["beat_naive"].astype(float).dropna()
+            share = None if is_naive or beat.empty else float(beat.mean())
+            rows.append({"basis": "Live", "model_id": model_id, "model": name, "group": group,
+                         "weeks": weeks, "mae_php": mae, "rmse_php": rmse, "mape": mape,
+                         "vs_naive": None if is_naive else ratio - 1, "beat_naive_share": share,
+                         "verdict": _live_verdict(ratio, weeks, is_naive),
+                         "period": f"{sub['forecast_week_ending'].min()} to {sub['forecast_week_ending'].max()}",
+                         "_order": order})
+        else:
+            rows.append({"basis": "Live", "model_id": model_id, "model": name, "group": group,
+                         "weeks": 0, "mae_php": None, "rmse_php": None, "mape": None,
+                         "vs_naive": None, "beat_naive_share": None,
+                         "verdict": "Waiting for data", "period": "", "_order": order})
+    out = pd.DataFrame(rows)
+    out["_basis"] = out["basis"].map({"Backtest": 0, "Live": 1})
+    out = out.sort_values(["_basis", "_order", "model_id"]).drop(columns=["_basis", "_order"])
+    return out[METRICS_HEADERS].reset_index(drop=True)
+
+
 # ------------------------------------------------------------ sheet I/O ---
 def sheet_date(value) -> str:
     """Date cell -> 'YYYY-MM-DD', whatever the sheet's display format/locale is.
@@ -291,6 +508,7 @@ def publish(backfill_weeks: int = 0, backfill_integrated: bool = False) -> None:
 
     spreadsheet, forecasts_ws = connect_worksheet()
     run_date = date.today().isoformat()
+    meta = json.loads(META_FILE.read_text()) if META_FILE.is_file() else {}
 
     actuals_ws = ensure_worksheet(spreadsheet, "Actuals", ACTUAL_HEADERS)
     if backfill_integrated:
@@ -336,8 +554,19 @@ def publish(backfill_weeks: int = 0, backfill_integrated: bool = False) -> None:
     if evaluation.empty:
         print("Evaluation is empty: no forecast week has a known actual yet (it fills in as weeks complete).")
 
-    if META_FILE.is_file():
-        meta = json.loads(META_FILE.read_text())
+    # Plain-language tabs for the Forecast and Metrics dashboard pages.
+    forecast_view = build_forecast_view(forecasts_df, actuals_df, meta, run_date)
+    write_table(ensure_worksheet_blank(spreadsheet, "Forecast_View"), forecast_view,
+                FORECAST_VIEW_HEADERS)
+    print(f"Forecast_View: {len(forecast_view)} row(s)"
+          + (f" for week ending {forecast_view['forecast_week_ending'].iloc[0]}"
+             if len(forecast_view) else " (no forecasts yet)"))
+    metrics = build_metrics(evaluation)
+    write_table(ensure_worksheet_blank(spreadsheet, "Metrics"), metrics, METRICS_HEADERS)
+    live_weeks = int(metrics.loc[metrics["basis"] == "Live", "weeks"].max()) if len(metrics) else 0
+    print(f"Metrics: {len(metrics)} row(s); most live weeks for one model: {live_weeks}.")
+
+    if meta:
         log_ws = ensure_worksheet(spreadsheet, "Run_Log", RUN_LOG_HEADERS)
         upsert_rows(log_ws, RUN_LOG_HEADERS, [run_log_row(meta, run_date)], [0, 2])
         print("Run_Log updated.")
