@@ -10,7 +10,7 @@
     "model_file": "model.keras",
     "scaler_file": "scalers.pkl",
     "tuned": true,
-    "selected_best": false,
+    "selected_best": true,
     "hyperparameters": {
         "n_layers": 1,
         "units_l0": 80,

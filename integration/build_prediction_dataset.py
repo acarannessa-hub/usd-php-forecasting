@@ -283,7 +283,7 @@ def main() -> None:
     if not api_key:
         raise EnvironmentError(
             "EIA_API_KEY is not set. In PowerShell run:\n"
-            '$env:EIA_API_KEY = "YOUR_EIA_API_KEY"'
+            '$env:EIA_API_KEY = "ezHOngZekS1PfAALA6csqvi0Z29zHNr7jTWnyzro"'
         )
 
     start, end = window_bounds(as_of)

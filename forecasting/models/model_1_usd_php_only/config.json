@@ -1,0 +1,28 @@
+{
+    "model_name": "Model 1 - USD/PHP Only",
+    "model_id": "model_1_usd_php_only",
+    "features": [
+        "usd_php"
+    ],
+    "lookback": 12,
+    "forecast_horizon": 1,
+    "model_file": "model.keras",
+    "scaler_file": "scalers.pkl",
+    "tuned": true,
+    "selected_best": false,
+    "hyperparameters": {
+        "n_layers": 2,
+        "units_l0": 96,
+        "units_l1": 48,
+        "dropout": 0.30000000000000004,
+        "learning_rate": 0.00941975362560329,
+        "batch_size": 16,
+        "optimizer": "adam"
+    },
+    "test_metrics": {
+        "MAE (PHP)": 0.43254244327545166,
+        "RMSE (PHP)": 0.5543804393359544,
+        "MAPE (%)": 0.7322294116020203
+    },
+    "validation_mae_php": 0.31301143765449524
+}
