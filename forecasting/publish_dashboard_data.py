@@ -21,6 +21,8 @@ Tabs (created automatically if missing):
     Forecast_View DERIVED, rewritten every run: the newest forecast week, one row
                  per model, with change vs last actual, Up/Down/Flat, a typical
                  range and a data-freshness note (Forecast page).
+    Forecast_Trend DERIVED, rewritten every run: last 26 actual weeks plus the
+                 coming forecast per model, for one "actual then forecast" line chart.
     Metrics      DERIVED, rewritten every run: fixed Backtest rows (notebook test
                  set) plus Live rows from real advance forecasts (Metrics page).
 
@@ -318,6 +320,42 @@ def build_forecast_view(forecasts: pd.DataFrame, actuals: pd.DataFrame, meta: di
     return out[FORECAST_VIEW_HEADERS].reset_index(drop=True)
 
 
+TREND_MODELS = [mid for mid, (order, _, _) in sorted(MODEL_INFO.items(), key=lambda kv: kv[1][0])]
+TREND_HEADERS = ["week_ending_date", "actual_usd_php"] + [f"forecast_model_{i}" for i in range(len(TREND_MODELS))]
+TREND_WEEKS = 26
+
+
+def build_forecast_trend(forecast_view: pd.DataFrame, actuals: pd.DataFrame) -> pd.DataFrame:
+    """Recent actual weeks plus the coming forecast, in one table for one line chart.
+
+    One row per week. actual_usd_php is filled for past weeks; forecast_model_N is
+    filled only for the forecast week, and ALSO for the last actual week (set equal
+    to the actual) so each forecast line starts where the actual line ends.
+    """
+    if forecast_view.empty or actuals.empty:
+        return pd.DataFrame(columns=TREND_HEADERS)
+    week = pd.to_datetime(forecast_view["forecast_week_ending"].iloc[0])
+    a = actuals.copy()
+    a["week_ending_date"] = pd.to_datetime(a["week_ending_date"])
+    a["usd_php"] = pd.to_numeric(a["usd_php"], errors="coerce")
+    a = a.dropna(subset=["usd_php"]).drop_duplicates("week_ending_date", keep="last")
+    past = a[a["week_ending_date"] < week].sort_values("week_ending_date").tail(TREND_WEEKS)
+    if past.empty:
+        return pd.DataFrame(columns=TREND_HEADERS)
+    rows = [{"week_ending_date": r.week_ending_date.strftime("%Y-%m-%d"),
+             "actual_usd_php": float(r.usd_php)} for r in past.itertuples()]
+    last_actual = rows[-1]["actual_usd_php"]
+    forecast_row = {"week_ending_date": week.strftime("%Y-%m-%d")}
+    for i, model_id in enumerate(TREND_MODELS):
+        match = forecast_view[forecast_view["model_id"] == model_id]
+        if match.empty:
+            continue
+        rows[-1][f"forecast_model_{i}"] = last_actual        # bridge point
+        forecast_row[f"forecast_model_{i}"] = float(match["predicted_usd_php"].iloc[0])
+    rows.append(forecast_row)
+    return pd.DataFrame(rows).reindex(columns=TREND_HEADERS)
+
+
 def _live_verdict(ratio: float, weeks: int, is_naive: bool) -> str:
     if is_naive:
         return "Reference" if weeks > 0 else "Waiting for data"
@@ -561,6 +599,9 @@ def publish(backfill_weeks: int = 0, backfill_integrated: bool = False) -> None:
     print(f"Forecast_View: {len(forecast_view)} row(s)"
           + (f" for week ending {forecast_view['forecast_week_ending'].iloc[0]}"
              if len(forecast_view) else " (no forecasts yet)"))
+    trend = build_forecast_trend(forecast_view, actuals_df)
+    write_table(ensure_worksheet_blank(spreadsheet, "Forecast_Trend"), trend, TREND_HEADERS)
+    print(f"Forecast_Trend: {len(trend)} row(s) (recent weeks + forecast week).")
     metrics = build_metrics(evaluation)
     write_table(ensure_worksheet_blank(spreadsheet, "Metrics"), metrics, METRICS_HEADERS)
     live_weeks = int(metrics.loc[metrics["basis"] == "Live", "weeks"].max()) if len(metrics) else 0
