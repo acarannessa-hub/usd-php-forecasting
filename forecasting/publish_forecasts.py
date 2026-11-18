@@ -155,7 +155,8 @@ def publish() -> None:
     print("Forecast publishing completed.")
     print(f"Spreadsheet: {spreadsheet.title}")
     print(f"Worksheet: {worksheet.title}")
-    print(f"Forecast week ending: {forecasts['forecast_week_ending'].iloc[0]}")
+    print("Forecast week(s) ending: "
+          + ", ".join(sorted(forecasts["forecast_week_ending"].astype(str).unique())))
     print(f"Rows added: {len(to_append)}")
     print(f"Existing rows updated: {len(to_update)}")
     print(f"Advance forecasts kept unchanged: {kept_in_advance}")

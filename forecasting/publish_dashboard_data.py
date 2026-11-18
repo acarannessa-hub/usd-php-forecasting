@@ -18,9 +18,10 @@ Tabs (created automatically if missing):
     Run_Log      one row per run: data freshness and carried-forward inflation.
     Latest       DERIVED, rewritten every run: the newest complete week, the week
                  before it and the change (for Looker Studio scorecards).
-    Forecast_View DERIVED, rewritten every run: the newest forecast week, one row
-                 per model, with change vs last actual, Up/Down/Flat, a typical
-                 range and a data-freshness note (Forecast page).
+    Forecast_View DERIVED, rewritten every run: the newest forecast of each model
+                 (models can have different forecast weeks), with change vs its
+                 last actual, Up/Down/Flat, a typical range and a data-freshness
+                 note (Forecast page).
     Forecast_Trend DERIVED, rewritten every run: last 26 actual weeks plus the
                  coming forecast per model, for one "actual then forecast" line chart.
     Metrics      DERIVED, rewritten every run: fixed Backtest rows (notebook test
@@ -47,6 +48,7 @@ sys.path.insert(0, str(ROOT / "forecasting"))
 
 PREDICTION_FILE = ROOT / "output" / "prediction_dataset.csv"
 META_FILE = ROOT / "output" / "prediction_dataset_meta.json"
+CORE_PREDICTION_FILE = ROOT / "output" / "prediction_dataset_core.csv"
 FULL_HISTORY_FILE = ROOT / "output" / "usd_php_weekly_full_history.csv"
 INTEGRATED_FILE = ROOT / "output" / "integrated_weekly_dataset.csv"
 LATEST_HEADERS = ["latest_week_ending", "latest_usd_php", "previous_usd_php",
@@ -74,6 +76,25 @@ def load_actuals(path: Path = PREDICTION_FILE) -> pd.DataFrame:
     out = data[ACTUAL_HEADERS].copy()
     out["week_ending_date"] = pd.to_datetime(out["week_ending_date"]).dt.strftime("%Y-%m-%d")
     return out
+
+
+def load_core_extra_weeks(full: pd.DataFrame, path: Path = CORE_PREDICTION_FILE) -> pd.DataFrame:
+    """Weeks newer than the all-input dataset (WTI not published yet): wti_price stays blank.
+
+    Only weeks AFTER the newest all-input week are returned, so an existing
+    Actuals row that already has a WTI value is never overwritten with a blank.
+    """
+    if not path.is_file():
+        return pd.DataFrame(columns=ACTUAL_HEADERS)
+    data = pd.read_csv(path)
+    needed = [c for c in ACTUAL_HEADERS if c != "wti_price"]
+    if any(c not in data.columns for c in needed):
+        return pd.DataFrame(columns=ACTUAL_HEADERS)
+    data["week_ending_date"] = pd.to_datetime(data["week_ending_date"]).dt.strftime("%Y-%m-%d")
+    newest = full["week_ending_date"].max() if len(full) else ""
+    data = data[data["week_ending_date"] > newest].copy()
+    data["wti_price"] = np.nan
+    return data[ACTUAL_HEADERS]
 
 
 def load_backfill(weeks: int, path: Path = FULL_HISTORY_FILE) -> pd.DataFrame:
@@ -249,9 +270,26 @@ def _weeks_text(n) -> str:
     return f"{int(n)} week" + ("" if int(n) == 1 else "s")
 
 
+# Which models read each inflation series (for the data note only).
+INFLATION_USERS = {
+    "ph_inflation_carried_forward_months": ("PH inflation", {"model_3_usd_php_inflation", "model_6_all_features"}),
+    "us_inflation_carried_forward_months": ("US inflation", {"model_4_usd_php_us_inflation", "model_6_all_features"}),
+}
+
+
+def _latest_sunday(day: pd.Timestamp) -> pd.Timestamp:
+    day = pd.Timestamp(day).normalize()
+    return day - pd.Timedelta(days=(day.dayofweek + 1) % 7)
+
+
 def build_forecast_view(forecasts: pd.DataFrame, actuals: pd.DataFrame, meta: dict | None,
                         run_date: str) -> pd.DataFrame:
-    """Newest forecast week only, one row per model, in plain language."""
+    """Newest forecast of EACH model, in plain language.
+
+    Models can have different forecast weeks (models that do not use oil price can
+    be a week ahead of those that do), so every row carries its own week, its own
+    last actual and its own typical range.
+    """
     if forecasts.empty or actuals.empty:
         return pd.DataFrame()
     f = forecasts.copy()
@@ -259,55 +297,56 @@ def build_forecast_view(forecasts: pd.DataFrame, actuals: pd.DataFrame, meta: di
     f["forecast_run_date"] = pd.to_datetime(f["forecast_run_date"], errors="coerce")
     f["predicted_usd_php"] = pd.to_numeric(f["predicted_usd_php"], errors="coerce")
     f = f.dropna(subset=["forecast_week_ending", "predicted_usd_php"])
-    if f.empty:
-        return pd.DataFrame()
-    week = f["forecast_week_ending"].max()
-    f = (f[f["forecast_week_ending"] == week].sort_values("forecast_run_date")
-         .drop_duplicates("model_id", keep="last"))
     skipped = sorted(set(f["model_id"]) - set(MODEL_INFO))
     if skipped:
         print(f"Forecast_View: skipping model(s) not on the dashboard: {', '.join(skipped)}")
     f = f[f["model_id"].isin(MODEL_INFO)]
     if f.empty:
         return pd.DataFrame()
+    # newest forecast week per model; if re-run, the latest run of that week
+    f = (f.sort_values(["model_id", "forecast_week_ending", "forecast_run_date"])
+         .drop_duplicates("model_id", keep="last"))
 
     a = actuals.copy()
     a["week_ending_date"] = pd.to_datetime(a["week_ending_date"])
     a["usd_php"] = pd.to_numeric(a["usd_php"], errors="coerce")
     a = a.dropna(subset=["usd_php"]).sort_values("week_ending_date")
-    before = a[a["week_ending_date"] < week]
-    if before.empty:
-        return pd.DataFrame()
-    last_week, last_actual = before["week_ending_date"].iloc[-1], float(before["usd_php"].iloc[-1])
-
-    band = typical_range(a, last_week)
-    low = last_actual + band[0] if band else np.nan
-    high = last_actual + band[1] if band else np.nan
 
     meta = meta or {}
-    behind = meta.get("weeks_behind_calendar")
-    if (a["week_ending_date"] == week).any():
-        status = "Week already ended: compare with the actual in the Metrics page"
-    elif isinstance(behind, (int, float)) and behind > 0:
-        status = f"Data is {_weeks_text(behind)} behind"
-    else:
-        status = "Up to date"
-    notes = [f"Based on data through week ending {last_week:%b} {last_week.day}, {last_week:%Y}"]
-    for label, key in (("PH inflation", "ph_inflation_carried_forward_months"),
-                       ("US inflation", "us_inflation_carried_forward_months")):
-        months = meta.get(key) or []
-        if months:
-            notes.append(f"{label} not yet published for {', '.join(months)} (last published value reused)")
-    note = "; ".join(notes)
-
-    start = week - pd.Timedelta(days=6)
-    label = (f"{start:%b} {start.day} to {week:%b} {week.day}, {week:%Y}" if start.month != week.month
-             else f"{start:%b} {start.day} to {week.day}, {week:%Y}")
+    today = pd.to_datetime(run_date, errors="coerce")
+    expected_latest = _latest_sunday(today if pd.notna(today) else pd.Timestamp.today())
 
     rows = []
     for _, r in f.iterrows():
+        week = r["forecast_week_ending"]
+        before = a[a["week_ending_date"] < week]
+        if before.empty:
+            continue
+        last_week = before["week_ending_date"].iloc[-1]
+        last_actual = float(before["usd_php"].iloc[-1])
+        band = typical_range(a, last_week)
+        low = last_actual + band[0] if band else np.nan
+        high = last_actual + band[1] if band else np.nan
+
+        behind = int((expected_latest - (week - pd.Timedelta(days=7))).days // 7)
+        if (a["week_ending_date"] == week).any():
+            status = "Week already ended: the actual rate is in"
+        elif behind > 0:
+            status = f"Data is {_weeks_text(behind)} behind"
+        else:
+            status = "Up to date"
+
+        notes = [f"Based on data through week ending {last_week:%b} {last_week.day}, {last_week:%Y}"]
+        for key, (label, users) in INFLATION_USERS.items():
+            months = meta.get(key) or []
+            if months and r["model_id"] in users:
+                notes.append(f"{label} not yet published for {', '.join(months)} (last published value reused)")
+
+        start = week - pd.Timedelta(days=6)
+        label = (f"{start:%b} {start.day} to {week:%b} {week.day}, {week:%Y}" if start.month != week.month
+                 else f"{start:%b} {start.day} to {week.day}, {week:%Y}")
         order, name, group = model_info(r["model_id"], r.get("model_name", ""))
-        change = float(r["predicted_usd_php"]) - last_actual
+        change = round(float(r["predicted_usd_php"]) - last_actual, 6)
         rows.append({
             "forecast_week_ending": week.strftime("%Y-%m-%d"), "forecast_week": label,
             "model_id": r["model_id"], "model": name, "group": group,
@@ -315,7 +354,10 @@ def build_forecast_view(forecasts: pd.DataFrame, actuals: pd.DataFrame, meta: di
             "change_php": change,
             "expects": "Flat" if abs(change) < FLAT_TOLERANCE else ("Up" if change > 0 else "Down"),
             "likely_low": low, "likely_high": high,
-            "data_status": status, "data_note": note, "updated_on": run_date, "_order": order})
+            "data_status": status, "data_note": "; ".join(notes),
+            "updated_on": run_date, "_order": order})
+    if not rows:
+        return pd.DataFrame()
     out = pd.DataFrame(rows).sort_values(["_order", "model_id"]).drop(columns="_order")
     return out[FORECAST_VIEW_HEADERS].reset_index(drop=True)
 
@@ -326,34 +368,39 @@ TREND_WEEKS = 26
 
 
 def build_forecast_trend(forecast_view: pd.DataFrame, actuals: pd.DataFrame) -> pd.DataFrame:
-    """Recent actual weeks plus the coming forecast, in one table for one line chart.
+    """Recent actual weeks plus each model's coming forecast, for one line chart.
 
     One row per week. actual_usd_php is filled for past weeks; forecast_model_N is
-    filled only for the forecast week, and ALSO for the last actual week (set equal
+    filled at the model's own forecast week, and ALSO at the week before it (set equal
     to the actual) so each forecast line starts where the actual line ends.
     """
     if forecast_view.empty or actuals.empty:
         return pd.DataFrame(columns=TREND_HEADERS)
-    week = pd.to_datetime(forecast_view["forecast_week_ending"].iloc[0])
+    fv = forecast_view.copy()
+    fv["forecast_week_ending"] = pd.to_datetime(fv["forecast_week_ending"])
+    last_forecast_week = fv["forecast_week_ending"].max()
     a = actuals.copy()
     a["week_ending_date"] = pd.to_datetime(a["week_ending_date"])
     a["usd_php"] = pd.to_numeric(a["usd_php"], errors="coerce")
     a = a.dropna(subset=["usd_php"]).drop_duplicates("week_ending_date", keep="last")
-    past = a[a["week_ending_date"] < week].sort_values("week_ending_date").tail(TREND_WEEKS)
+    past = a[a["week_ending_date"] < last_forecast_week].sort_values("week_ending_date").tail(TREND_WEEKS)
     if past.empty:
         return pd.DataFrame(columns=TREND_HEADERS)
-    rows = [{"week_ending_date": r.week_ending_date.strftime("%Y-%m-%d"),
-             "actual_usd_php": float(r.usd_php)} for r in past.itertuples()]
-    last_actual = rows[-1]["actual_usd_php"]
-    forecast_row = {"week_ending_date": week.strftime("%Y-%m-%d")}
+    rows = {r.week_ending_date: {"week_ending_date": r.week_ending_date,
+                                 "actual_usd_php": float(r.usd_php)} for r in past.itertuples()}
     for i, model_id in enumerate(TREND_MODELS):
-        match = forecast_view[forecast_view["model_id"] == model_id]
+        match = fv[fv["model_id"] == model_id]
         if match.empty:
             continue
-        rows[-1][f"forecast_model_{i}"] = last_actual        # bridge point
-        forecast_row[f"forecast_model_{i}"] = float(match["predicted_usd_php"].iloc[0])
-    rows.append(forecast_row)
-    return pd.DataFrame(rows).reindex(columns=TREND_HEADERS)
+        week = match["forecast_week_ending"].iloc[0]
+        bridge = week - pd.Timedelta(days=7)
+        if bridge in rows:
+            rows[bridge][f"forecast_model_{i}"] = rows[bridge]["actual_usd_php"]
+        rows.setdefault(week, {"week_ending_date": week})[f"forecast_model_{i}"] = \
+            float(match["predicted_usd_php"].iloc[0])
+    out = pd.DataFrame([rows[k] for k in sorted(rows)]).reindex(columns=TREND_HEADERS)
+    out["week_ending_date"] = pd.to_datetime(out["week_ending_date"]).dt.strftime("%Y-%m-%d")
+    return out
 
 
 def _live_verdict(ratio: float, weeks: int, is_naive: bool) -> str:
@@ -560,6 +607,11 @@ def publish(backfill_weeks: int = 0, backfill_integrated: bool = False) -> None:
                                update_existing=False)
         print(f"Backfill: {added} older week(s) added to Actuals.")
     latest = load_actuals()
+    core_extra = load_core_extra_weeks(latest)
+    if len(core_extra):
+        print(f"Actuals: {len(core_extra)} newer week(s) from the no-WTI dataset "
+              f"({', '.join(core_extra['week_ending_date'])}); wti_price left blank.")
+        latest = pd.concat([latest, core_extra], ignore_index=True)
     added, updated = upsert_rows(actuals_ws, ACTUAL_HEADERS, latest.values.tolist(), [0])
     print(f"Actuals: {added} added, {updated} updated.")
 
@@ -597,7 +649,7 @@ def publish(backfill_weeks: int = 0, backfill_integrated: bool = False) -> None:
     write_table(ensure_worksheet_blank(spreadsheet, "Forecast_View"), forecast_view,
                 FORECAST_VIEW_HEADERS)
     print(f"Forecast_View: {len(forecast_view)} row(s)"
-          + (f" for week ending {forecast_view['forecast_week_ending'].iloc[0]}"
+          + (f" (forecast weeks: {', '.join(sorted(forecast_view['forecast_week_ending'].unique()))})"
              if len(forecast_view) else " (no forecasts yet)"))
     trend = build_forecast_trend(forecast_view, actuals_df)
     write_table(ensure_worksheet_blank(spreadsheet, "Forecast_Trend"), trend, TREND_HEADERS)

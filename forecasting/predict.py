@@ -5,8 +5,15 @@ Run from the project root (build the input first):
     python .\\forecasting\\predict.py
     python .\\forecasting\\predict.py --input output\\integrated_weekly_dataset.csv
 
+Each model forecasts the week after the newest complete week of ITS OWN inputs:
+models that use oil price (WTI) read prediction_dataset.csv; the others read
+prediction_dataset_core.csv, which can be one week newer because WTI publishes
+late. Rows in the output can therefore have different forecast weeks.
+
 Inputs:
-    output/prediction_dataset.csv (latest 12 complete weeks; default)
+    output/prediction_dataset.csv (latest 12 complete weeks, all inputs; default)
+    output/prediction_dataset_core.csv (latest 12 complete weeks without WTI;
+        optional: if missing, every model uses prediction_dataset.csv)
     forecasting/models/model_*/config.json (features, lookback; optional tuned/hyperparameters)
     forecasting/models/model_*/model.keras (LSTM models)
     forecasting/models/model_*/scalers.pkl (LSTM models)
@@ -30,6 +37,7 @@ import pandas as pd
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 INPUT_FILE = PROJECT_ROOT / "output" / "prediction_dataset.csv"
+CORE_INPUT_FILE = PROJECT_ROOT / "output" / "prediction_dataset_core.csv"
 MODELS_DIR = PROJECT_ROOT / "forecasting" / "models"
 OUTPUT_FILE = PROJECT_ROOT / "output" / "weekly_forecasts.csv"
 
@@ -55,9 +63,14 @@ REQUIRED_COLUMNS = [
     "week_start_date", "week_ending_date", "usd_php", "ma7",
     "wti_price", "ph_inflation", "us_inflation",
 ]
+CORE_COLUMNS = [column for column in REQUIRED_COLUMNS if column != "wti_price"]
 
 
-def load_integrated_data(input_file: Path = INPUT_FILE) -> pd.DataFrame:
+def load_integrated_data(
+    input_file: Path = INPUT_FILE,
+    required_columns: list[str] | None = None,
+) -> pd.DataFrame:
+    required_columns = required_columns or REQUIRED_COLUMNS
     if not input_file.exists():
         raise FileNotFoundError(
             f"Input dataset not found: {input_file}\n"
@@ -68,7 +81,7 @@ def load_integrated_data(input_file: Path = INPUT_FILE) -> pd.DataFrame:
         input_file,
         parse_dates=["week_start_date", "week_ending_date"],
     )
-    missing = [column for column in REQUIRED_COLUMNS if column not in data.columns]
+    missing = [column for column in required_columns if column not in data.columns]
     if missing:
         raise ValueError(f"Integrated dataset is missing columns: {missing}")
     if len(data) < LOOKBACK:
@@ -82,7 +95,7 @@ def load_integrated_data(input_file: Path = INPUT_FILE) -> pd.DataFrame:
 
     # The final lookback rows must be complete for every feature used by the models.
     latest_window = data.tail(LOOKBACK).copy()
-    numeric_features = [column for column in REQUIRED_COLUMNS if column not in {
+    numeric_features = [column for column in required_columns if column not in {
         "week_start_date", "week_ending_date"
     }]
     latest_window[numeric_features] = latest_window[numeric_features].apply(
@@ -100,10 +113,10 @@ def load_integrated_data(input_file: Path = INPUT_FILE) -> pd.DataFrame:
         raise ValueError("The latest 12 rows contain infinite feature values.")
 
     # Column names/order must match what the models were trained on.
-    if list(data.columns) != REQUIRED_COLUMNS:
+    if list(data.columns) != required_columns:
         raise ValueError(
             f"Unexpected columns/order: {list(data.columns)}; "
-            f"expected {REQUIRED_COLUMNS}."
+            f"expected {required_columns}."
         )
 
     # The 12 rows must be consecutive Monday-Sunday weeks (no gaps).
@@ -128,7 +141,7 @@ def load_integrated_data(input_file: Path = INPUT_FILE) -> pd.DataFrame:
     newest = pd.Timestamp(latest_window["week_ending_date"].iloc[-1])
     if newest < expected_latest:
         print(
-            f"WARNING: latest week in the input ends {newest.date()}, but the "
+            f"WARNING: latest week in {input_file.name} ends {newest.date()}, but the "
             f"latest complete calendar week ends {expected_latest.date()}. "
             "Rebuild the prediction dataset to use newer data."
         )
@@ -225,32 +238,57 @@ def predict_lstm(model_folder: str, features: list[str], window: pd.DataFrame) -
     return float(prediction)
 
 
+def uses_wti(features: list[str]) -> bool:
+    return "wti_price" in features
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Next-week USD/PHP inference")
-    parser.add_argument("--input", type=Path, default=INPUT_FILE)
+    parser.add_argument("--input", type=Path, default=INPUT_FILE,
+                        help="All-input dataset (used by models that need WTI)")
+    parser.add_argument("--core-input", type=Path, default=CORE_INPUT_FILE,
+                        help="Dataset without WTI (used by the other models)")
     args = parser.parse_args()
-    data = load_integrated_data(args.input)
-    latest_window = data.tail(LOOKBACK).copy()
-    latest_rate = float(data.iloc[-1]["usd_php"])
-    last_week_ending = pd.Timestamp(data.iloc[-1]["week_ending_date"])
-    forecast_week_ending = last_week_ending + pd.Timedelta(days=7)
-    forecast_week_start = forecast_week_ending - pd.Timedelta(days=6)
 
-    results = [{
-        "model_id": "model_0_naive_baseline",
-        "model_name": "Naive Baseline",
-        "forecast_week_start": forecast_week_start.date().isoformat(),
-        "forecast_week_ending": forecast_week_ending.date().isoformat(),
-        "latest_observed_week_ending": last_week_ending.date().isoformat(),
-        "latest_observed_usd_php": latest_rate,
-        "predicted_usd_php": latest_rate,
-        "status": "success",
-    }]
+    full = load_integrated_data(args.input)
+    if args.core_input.exists():
+        core = load_integrated_data(args.core_input, CORE_COLUMNS)
+    else:
+        print(f"NOTE: {args.core_input.name} not found; every model uses {args.input.name}.")
+        core = full
+
+    def week_info(data: pd.DataFrame) -> dict:
+        last = pd.Timestamp(data.iloc[-1]["week_ending_date"])
+        end = last + pd.Timedelta(days=7)
+        return {
+            "window": data.tail(LOOKBACK).copy(),
+            "rate": float(data.iloc[-1]["usd_php"]),
+            "last": last,
+            "forecast_end": end,
+            "forecast_start": end - pd.Timedelta(days=6),
+        }
+
+    def row(model_id, model_name, info, prediction):
+        return {
+            "model_id": model_id,
+            "model_name": model_name,
+            "forecast_week_start": info["forecast_start"].date().isoformat(),
+            "forecast_week_ending": info["forecast_end"].date().isoformat(),
+            "latest_observed_week_ending": info["last"].date().isoformat(),
+            "latest_observed_usd_php": info["rate"],
+            "predicted_usd_php": prediction,
+            "status": "success",
+        }
+
+    full_info, core_info = week_info(full), week_info(core)
+    # Naive baseline uses the newest complete week available for USD/PHP.
+    results = [row("model_0_naive_baseline", "Naive Baseline", core_info, core_info["rate"])]
 
     for model_folder, features in MODEL_FOLDERS.items():
+        info = full_info if uses_wti(features) else core_info
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            prediction = predict_lstm(model_folder, features, latest_window)
+            prediction = predict_lstm(model_folder, features, info["window"])
         version_warnings = [
             str(item.message) for item in caught
             if "InconsistentVersionWarning" in item.category.__name__
@@ -260,26 +298,17 @@ def main() -> None:
                 f"WARNING: {model_folder} scaler was saved with a different "
                 "scikit-learn version. Consider using scikit-learn==1.6.1."
             )
-        results.append({
-            "model_id": model_folder,
-            "model_name": model_folder.replace("_", " ").title(),
-            "forecast_week_start": forecast_week_start.date().isoformat(),
-            "forecast_week_ending": forecast_week_ending.date().isoformat(),
-            "latest_observed_week_ending": last_week_ending.date().isoformat(),
-            "latest_observed_usd_php": latest_rate,
-            "predicted_usd_php": prediction,
-            "status": "success",
-        })
+        results.append(row(model_folder, model_folder.replace("_", " ").title(),
+                           info, prediction))
 
     forecast_df = pd.DataFrame(results)
     OUTPUT_FILE.parent.mkdir(parents=True, exist_ok=True)
     forecast_df.to_csv(OUTPUT_FILE, index=False, float_format="%.6f")
 
     print("\nNext-week forecasts generated successfully.")
-    print(f"Latest observed week ending: {last_week_ending.date()}")
-    print(f"Forecast week: {forecast_week_start.date()} to {forecast_week_ending.date()}")
     print(f"Output: {OUTPUT_FILE}")
-    print(forecast_df[["model_id", "predicted_usd_php"]].to_string(index=False))
+    print(forecast_df[["model_id", "forecast_week_ending", "latest_observed_week_ending",
+                       "predicted_usd_php"]].to_string(index=False))
 
 
 if __name__ == "__main__":

@@ -2,7 +2,12 @@
 Build a small, up-to-date INPUT dataset for inference only.
 
 Output:
-    output/prediction_dataset.csv        (exactly the latest 12 complete weeks)
+    output/prediction_dataset.csv        (exactly the latest 12 complete weeks;
+                                          every input incl. WTI is complete)
+    output/prediction_dataset_core.csv   (latest 12 complete weeks WITHOUT WTI:
+                                          for models that do not use oil price;
+                                          can end 1+ weeks later than the file
+                                          above because WTI publishes late)
     output/prediction_dataset_meta.json  (audit info: windows, carried-forward
                                           inflation months, forecast week)
 
@@ -51,8 +56,11 @@ import fetch_usd_php  # noqa: E402
 import fetch_wti  # noqa: E402
 from build_weekly_dataset import FINAL_COLUMNS  # noqa: E402  (training column order)
 
+CORE_COLUMNS = [column for column in FINAL_COLUMNS if column != "wti_price"]
+
 OUTPUT_DIR = PROJECT_ROOT / "output"
 PREDICTION_FILE = OUTPUT_DIR / "prediction_dataset.csv"
+CORE_PREDICTION_FILE = OUTPUT_DIR / "prediction_dataset_core.csv"
 META_FILE = OUTPUT_DIR / "prediction_dataset_meta.json"
 
 LOOKBACK = 12            # rows required by the models
@@ -166,6 +174,61 @@ def match_inflation(
     return weekly
 
 
+def usd_php_weekly_window(
+    usd_php_daily_all: pd.DataFrame,
+    as_of: pd.Timestamp,
+    allow_incomplete: bool,
+) -> pd.DataFrame:
+    """USD/PHP weekly rows (with MA7 on the whole window) for the recent window."""
+    start, end = window_bounds(as_of)
+    usd_daily = usd_php_daily_all[
+        usd_php_daily_all["date"].between(start, end)
+    ].copy()
+    usd_daily = usd_daily.dropna(subset=["usd_php"])
+    guard_usd_php_daily(usd_daily)
+    usd_daily = fetch_usd_php.clean_daily_data(usd_daily)
+    usd_weekly = fetch_usd_php.aggregate_weekly(usd_daily, start, end)
+    return drop_unfinished_last_week(
+        usd_weekly, usd_daily, "USD/PHP", allow_incomplete
+    )
+
+
+def build_core_frame(
+    usd_php_daily_all: pd.DataFrame,
+    ph_monthly: pd.DataFrame,
+    us_monthly: pd.DataFrame,
+    as_of: pd.Timestamp,
+    allow_incomplete: bool = False,
+) -> tuple[pd.DataFrame, dict]:
+    """Latest 12 complete weeks WITHOUT the WTI column.
+
+    Models 0-4 do not use oil price. WTI publishes late, so requiring it would
+    hold these models back by a week. Nothing is filled in: every value is a
+    published value, and the file only drops the WTI column.
+    """
+    weekly = usd_php_weekly_window(usd_php_daily_all, as_of, allow_incomplete)
+    weekly = weekly[weekly["ma7"].notna()].reset_index(drop=True)
+    if len(weekly) < LOOKBACK:
+        raise ValueError(
+            f"Only {len(weekly)} complete USD/PHP weeks with a valid MA7 are "
+            f"available; {LOOKBACK} are required. Check the sources."
+        )
+    meta: dict = {}
+    weekly = match_inflation(weekly, ph_monthly, "ph_inflation", "PH", meta)
+    weekly = match_inflation(weekly, us_monthly, "us_inflation", "US", meta)
+    frame = weekly[CORE_COLUMNS].tail(LOOKBACK).reset_index(drop=True)
+    validate_prediction_frame(frame, CORE_COLUMNS)
+
+    latest = frame["week_ending_date"].iloc[-1]
+    expected_latest = latest_complete_week_end(as_of)
+    core_meta = {
+        "core_latest_complete_week_ending": str(latest.date()),
+        "core_forecast_week_ending": str((latest + pd.Timedelta(days=7)).date()),
+        "core_weeks_behind_calendar": int((expected_latest - latest).days // 7),
+    }
+    return frame, core_meta
+
+
 def build_prediction_frame(
     usd_php_daily_all: pd.DataFrame,
     wti_daily: pd.DataFrame,
@@ -183,16 +246,7 @@ def build_prediction_frame(
     }
 
     # ---- USD/PHP: same cleaning + weekly aggregation + MA7 as training ----
-    usd_daily = usd_php_daily_all[
-        usd_php_daily_all["date"].between(start, end)
-    ].copy()
-    usd_daily = usd_daily.dropna(subset=["usd_php"])
-    guard_usd_php_daily(usd_daily)
-    usd_daily = fetch_usd_php.clean_daily_data(usd_daily)
-    usd_weekly = fetch_usd_php.aggregate_weekly(usd_daily, start, end)
-    usd_weekly = drop_unfinished_last_week(
-        usd_weekly, usd_daily, "USD/PHP", allow_incomplete
-    )
+    usd_weekly = usd_php_weekly_window(usd_php_daily_all, as_of, allow_incomplete)
 
     # ---- WTI: same cleaning + weekly aggregation as training ----
     wti_clean = wti_daily[wti_daily["date"].between(start, end)].copy()
@@ -245,8 +299,9 @@ def build_prediction_frame(
     return frame, meta
 
 
-def validate_prediction_frame(frame: pd.DataFrame) -> None:
-    if list(frame.columns) != FINAL_COLUMNS:
+def validate_prediction_frame(frame: pd.DataFrame, columns: list[str] | None = None) -> None:
+    columns = columns or FINAL_COLUMNS
+    if list(frame.columns) != columns:
         raise ValueError(f"Unexpected columns/order: {list(frame.columns)}")
     if len(frame) != LOOKBACK:
         raise ValueError(f"Expected {LOOKBACK} rows, found {len(frame)}.")
@@ -256,7 +311,7 @@ def validate_prediction_frame(frame: pd.DataFrame) -> None:
         frame["week_ending_date"].dt.dayofweek == 6
     ).all():
         raise ValueError("Weeks must run Monday-Sunday.")
-    numeric = frame[FINAL_COLUMNS[2:]].apply(pd.to_numeric, errors="coerce")
+    numeric = frame[columns[2:]].apply(pd.to_numeric, errors="coerce")
     if not np.isfinite(numeric.to_numpy(dtype=float)).all():
         raise ValueError("Missing or non-finite feature values in the 12 rows.")
 
@@ -283,7 +338,7 @@ def main() -> None:
     if not api_key:
         raise EnvironmentError(
             "EIA_API_KEY is not set. In PowerShell run:\n"
-            '$env:EIA_API_KEY = "ezHOngZekS1PfAALA6csqvi0Z29zHNr7jTWnyzro"'
+            '$env:EIA_API_KEY = "<your EIA key>"'
         )
 
     start, end = window_bounds(as_of)
@@ -303,15 +358,26 @@ def main() -> None:
         usd_all, wti_daily, ph, us, as_of, args.allow_incomplete_last_week
     )
 
+    core_frame, core_meta = build_core_frame(
+        usd_all, ph, us, as_of, args.allow_incomplete_last_week
+    )
+    meta.update(core_meta)
+
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     frame.to_csv(PREDICTION_FILE, index=False, date_format="%Y-%m-%d")
+    core_frame.to_csv(CORE_PREDICTION_FILE, index=False, date_format="%Y-%m-%d")
     META_FILE.write_text(json.dumps(meta, indent=2), encoding="utf-8")
 
     print(f"\nSaved: {PREDICTION_FILE}")
+    print(f"Saved: {CORE_PREDICTION_FILE}")
     print(f"Saved: {META_FILE}")
     print(frame.to_string(index=False))
-    print(f"\nLatest complete week ends {meta['latest_complete_week_ending']}; "
-          f"forecast week ends {meta['forecast_week_ending']}.")
+    print(f"\nAll-input data (Models 5-6): latest complete week ends "
+          f"{meta['latest_complete_week_ending']}; forecast week ends "
+          f"{meta['forecast_week_ending']}.")
+    print(f"Core data without WTI (Models 0-4): latest complete week ends "
+          f"{meta['core_latest_complete_week_ending']}; forecast week ends "
+          f"{meta['core_forecast_week_ending']}.")
 
 
 if __name__ == "__main__":
