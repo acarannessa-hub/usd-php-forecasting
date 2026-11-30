@@ -3,6 +3,14 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from value_checks import (
+    InvalidValueError,
+    is_blank,
+    parse_number,
+    raise_if_invalid,
+    raw_text,
+)
+
 
 # Source Google Sheet used in Notebook 03
 SHEET_ID = "11FMzGU4FAN4uei3Axn_0hPpJ5KpvkrWN5j0x3eCWf8E"
@@ -54,6 +62,38 @@ def split_unpublished_tail(
     )
 
 
+def parse_values(us: pd.DataFrame) -> pd.Series:
+    """Parse INFLATION RATE with the shared blank/invalid rule.
+
+    Expects the stripped MONTHS column and the parsed date column. A
+    non-numeric value, or a value in a row whose MONTHS label is not a valid
+    "Month YYYY", is invalid. Every invalid cell is reported in one ValueError.
+    """
+    invalid = []
+    rates = []
+
+    for idx, row in us.iterrows():
+        row_ref = f"sheet row {idx + 2}"
+        has_date = pd.notna(row["date"])
+        try:
+            rate = parse_number(row["INFLATION RATE"])
+        except InvalidValueError:
+            rate = None
+            where = f"{row['date']:%Y-%m}" if has_date else row_ref
+            invalid.append(
+                ("US inflation value", raw_text(row["INFLATION RATE"]), where)
+            )
+        else:
+            if rate is not None and not has_date and not is_blank(row["MONTHS"]):
+                invalid.append(
+                    ("US inflation month label", raw_text(row["MONTHS"]), row_ref)
+                )
+        rates.append(np.nan if rate is None else rate)
+
+    raise_if_invalid(invalid)
+    return pd.Series(rates, index=us.index, dtype="float64")
+
+
 def preprocess_us_inflation(raw: pd.DataFrame) -> pd.DataFrame:
     """Apply Notebook 03's extraction, cleaning, and validation rules."""
     us = raw[["MONTHS", "INFLATION RATE"]].copy()
@@ -64,10 +104,8 @@ def preprocess_us_inflation(raw: pd.DataFrame) -> pd.DataFrame:
         format="%B %Y",
         errors="coerce",
     )
-    us["inflation_rate"] = pd.to_numeric(
-        us["INFLATION RATE"],
-        errors="coerce",
-    )
+    # Blank cells become NaN; non-numeric cells stop the run.
+    us["inflation_rate"] = parse_values(us)
 
     # Retain only the common study period, then standardize the columns.
     us = us[us["date"].between(START_DATE, END_DATE)].copy()

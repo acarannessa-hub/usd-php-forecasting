@@ -1,7 +1,10 @@
+import calendar
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+
+from value_checks import InvalidValueError, parse_number, raise_if_invalid, raw_text
 
 
 # Source Google Sheet used in Notebook 02
@@ -19,6 +22,12 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 OUTPUT_DIR = PROJECT_ROOT / "output"
 OUTPUT_FILE = OUTPUT_DIR / "ph_inflation_monthly_preprocessed.csv"
 
+MONTH_NUMBERS = {
+    name.lower(): number
+    for number, name in enumerate(calendar.month_name)
+    if name
+}
+
 
 def load_source() -> pd.DataFrame:
     """Load Philippine inflation data from the source Google Sheet."""
@@ -35,16 +44,64 @@ def load_source() -> pd.DataFrame:
     return raw
 
 
+def parse_values(ph: pd.DataFrame) -> pd.DataFrame:
+    """Parse year and inflation_rate with the shared blank/invalid rule.
+
+    Only data rows (month column holds a month name) are checked: the title
+    and header block above the table has text in these columns. Every invalid
+    cell is collected and reported in one ValueError.
+    """
+    invalid = []
+    years, rates = [], []
+
+    for idx, row in ph.iterrows():
+        month_name = str(row["month"]).strip()
+        month_num = MONTH_NUMBERS.get(month_name.lower())
+        is_data_row = month_num is not None
+        row_ref = f"{month_name} (sheet row {idx + 2})"
+
+        try:
+            year = parse_number(row["year"])
+        except InvalidValueError:
+            year = None
+            if is_data_row:
+                invalid.append(
+                    ("PH inflation year", raw_text(row["year"]), row_ref)
+                )
+
+        try:
+            rate = parse_number(row["inflation_rate"])
+        except InvalidValueError:
+            rate = None
+            if is_data_row:
+                where = (
+                    f"{int(year):04d}-{month_num:02d}"
+                    if year is not None
+                    else row_ref
+                )
+                invalid.append(
+                    ("PH inflation value", raw_text(row["inflation_rate"]), where)
+                )
+
+        years.append(np.nan if year is None else year)
+        rates.append(np.nan if rate is None else rate)
+
+    raise_if_invalid(invalid)
+
+    parsed = ph.copy()
+    parsed["year"] = pd.Series(years, index=ph.index, dtype="float64")
+    parsed["inflation_rate"] = pd.Series(rates, index=ph.index, dtype="float64")
+    return parsed
+
+
 def preprocess_ph_inflation(raw: pd.DataFrame) -> pd.DataFrame:
     """Apply Notebook 02's extraction, cleaning, and validation rules."""
     ph = raw[["Unnamed: 2", "Unnamed: 3", "Unnamed: 5"]].copy()
     ph.columns = ["year", "month", "inflation_rate"]
 
-    ph["year"] = pd.to_numeric(ph["year"], errors="coerce")
     ph["month"] = ph["month"].astype("string").str.strip()
-    ph["inflation_rate"] = pd.to_numeric(
-        ph["inflation_rate"], errors="coerce"
-    )
+    # Blank cells become NaN; non-numeric cells in data rows stop the run.
+    ph = parse_values(ph)
 
     ph["date"] = pd.to_datetime(
         ph["year"].astype("Int64").astype("string")

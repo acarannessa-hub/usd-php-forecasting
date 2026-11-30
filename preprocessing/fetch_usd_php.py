@@ -3,6 +3,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from value_checks import InvalidValueError, parse_number, raise_if_invalid, raw_text
+
 
 # Source: Google Sheet used in Notebook 01
 SHEET_ID = "1VHFoeSaOXdDlsBhxJ7QxZ1sLxDzrwSPRM04fJ1Z01hs"
@@ -33,6 +35,7 @@ def wide_calendar_to_daily(raw: pd.DataFrame) -> pd.DataFrame:
     first_col = raw.columns[0]
     year_rows = []
     records = []
+    invalid = []
 
     for idx, value in raw[first_col].items():
         try:
@@ -63,24 +66,26 @@ def wide_calendar_to_daily(raw: pd.DataFrame) -> pd.DataFrame:
                 if month_num >= len(row):
                     continue
 
-                token = str(row.iloc[month_num]).strip()
-
-                if token in {"", "..", "...", "nan", "NaN", "None"}:
-                    value = np.nan
-                else:
-                    value = pd.to_numeric(
-                        token.replace(",", "")
-                        .replace("$", "")
-                        .replace("%", ""),
-                        errors="coerce",
-                    )
-
+                # Cells for impossible dates (e.g. Feb 30) hold layout
+                # placeholders, so skip them before checking the value.
                 try:
                     date = pd.Timestamp(year, month_num, day)
                 except ValueError:
                     continue
 
-                records.append((date, value))
+                cell = row.iloc[month_num]
+                try:
+                    value = parse_number(cell)
+                except InvalidValueError:
+                    invalid.append(
+                        ("USD/PHP value", raw_text(cell), f"{date:%Y-%m-%d}")
+                    )
+                    continue
+
+                records.append((date, np.nan if value is None else value))
+
+    # Checked over the WHOLE sheet, before any date-window filtering.
+    raise_if_invalid(invalid)
 
     daily = pd.DataFrame(records, columns=["date", "usd_php"])
     if daily.empty:
