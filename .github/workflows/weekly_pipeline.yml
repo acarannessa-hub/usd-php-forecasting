@@ -8,10 +8,8 @@ on:
         required: false
         default: ""
   schedule:
-    # TESTING: every 5 minutes (GitHub's minimum). Remove when done.
-    - cron: "*/5 * * * *"
-    # PRODUCTION: Thursdays 01:00 UTC. Uncomment when done.
-    # - cron: "0 1 * * 4"
+    - cron: "0 1 * * 1"   # Monday 9:00 AM PH time
+    - cron: "0 1 * * 4"   # Thursday 9:00 AM PH time (after EIA's Wednesday WTI release)
 
 permissions:
   contents: read

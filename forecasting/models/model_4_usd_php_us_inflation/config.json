@@ -19,10 +19,11 @@
         "batch_size": 16,
         "optimizer": "rmsprop"
     },
+    "seed": 7,
     "test_metrics": {
-        "MAE (PHP)": 0.45736828446388245,
-        "RMSE (PHP)": 0.5682495115876354,
-        "MAPE (%)": 0.7748852968215942
+        "MAE (PHP)": 0.4247002899646759,
+        "RMSE (PHP)": 0.5417463140129029,
+        "MAPE (%)": 0.7209368944168091
     },
-    "validation_mae_php": 0.3058023452758789
+    "validation_mae_php": 0.3033638894557953
 }

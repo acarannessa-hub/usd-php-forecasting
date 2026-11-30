@@ -206,7 +206,7 @@ MODEL_INFO = {
     "model_1_usd_php_only": (1, "Model 1 · USD/PHP only", "Comparable"),
     "model_2_usd_php_ma7": (2, "Model 2 · USD/PHP + 7-week average", "Comparable"),
     "model_3_usd_php_inflation": (3, "Model 3 · + PH inflation", "Comparable"),
-    "model_4_usd_php_us_inflation": (4, "Model 4 · + US inflation", "Experimental"),
+    "model_4_usd_php_us_inflation": (4, "Model 4 · + US inflation", "Comparable"),
     "model_5_usd_php_wti": (5, "Model 5 · + oil price (WTI)", "Experimental"),
     "model_6_all_features": (6, "Model 6 · all inputs", "Experimental"),
 }
@@ -228,9 +228,9 @@ BACKTEST = {
     # model_id: (mae, rmse, mape, beat_naive_share, verdict)
     NAIVE_ID: (0.3996, 0.5285, 0.006803, None, "Reference"),
     "model_2_usd_php_ma7": (0.4149, 0.5334, 0.007041, 0.506494, "About the same as naive"),
+    "model_4_usd_php_us_inflation": (0.4247, 0.5417, 0.007209, 0.480519, "About the same as naive"),
     "model_3_usd_php_inflation": (0.4273, 0.5527, 0.007247, 0.454545, "About the same as naive"),
     "model_1_usd_php_only": (0.4325, 0.5544, 0.007322, 0.467532, "About the same as naive"),
-    "model_4_usd_php_us_inflation": (0.4574, 0.5682, 0.007749, 0.376623, "Worse than naive"),
     "model_6_all_features": (0.5044, 0.6302, 0.008518, 0.389610, "Worse than naive"),
     "model_5_usd_php_wti": (0.5102, 0.6480, 0.008622, 0.376623, "Worse than naive"),
 }
